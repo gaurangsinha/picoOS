@@ -2,7 +2,7 @@
 
 Goal: Build the power-loss-safe `pico-flashfs` from scratch, mount persistent `/etc`, complete the text & embedded stream-processing UNIX tools (`grep`, `debounce`, `toggle`, `watch`, etc.), add `sh` + `/etc/init.sh` boot execution, and test power cuts and persistence in `pico-sim`.
 
-- [ ] **P2-01: CRC32 & 256 B Page-Aligned Record Codec (`pico-flashfs`)**
+- [x] **P2-01: CRC32 & 256 B Page-Aligned Record Codec (`pico-flashfs`)**
   - **Dependencies:** P1-01
   - **Scope:** Implement pure-Rust `#![no_std]` CRC32 (IEEE 802.3), 16-byte sector header codec (`magic`, `erase_gen`, `sector_seq`, `header_crc32`), and 256 B page-aligned log record encoder/decoder (`Write`, `Delete`, `Mkdir`) with strict bounds validation against `FlashDevice`.
   - **Measurable Outcome:** Round-trip and single-bit-flip corruption tests verify every header/record field fails validation cleanly without panicking; `cargo xtask mcdc -p pico-flashfs` passes at `100.00%`.
