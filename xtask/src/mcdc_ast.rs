@@ -58,7 +58,13 @@ impl std::fmt::Display for Violation {
                 format!("coverage suppression attribute `{attr}` is forbidden in non-test code")
             }
         };
-        write!(f, "{}:{}:{}: {msg}", self.file.display(), self.line, self.col)
+        write!(
+            f,
+            "{}:{}:{}: {msg}",
+            self.file.display(),
+            self.line,
+            self.col
+        )
     }
 }
 
@@ -69,7 +75,10 @@ pub fn run_ast_check(workspace_root: &Path, crates: &[&str]) -> Result<(), Strin
     for krate in crates {
         let src_dir = workspace_root.join("crates").join(krate).join("src");
         if !src_dir.is_dir() {
-            return Err(format!("core crate source directory missing: {}", src_dir.display()));
+            return Err(format!(
+                "core crate source directory missing: {}",
+                src_dir.display()
+            ));
         }
         let mut rs_files = Vec::new();
         collect_rs_files(&src_dir, &mut rs_files)?;
@@ -160,10 +169,7 @@ impl AstMcdcVisitor {
     fn check_bool_decision(&mut self, expr: &Expr) {
         let count = count_atomic_conditions(expr);
         if count > 2 {
-            self.push(
-                expr.span(),
-                ViolationKind::TooManyBoolConditions { count },
-            );
+            self.push(expr.span(), ViolationKind::TooManyBoolConditions { count });
         }
         self.visit_bool_leaves(expr);
     }
@@ -353,7 +359,10 @@ impl<'ast> Visit<'ast> for AstMcdcVisitor {
                 self.check_attrs(&call.attrs);
                 let method = call.method.to_string();
                 if is_forbidden_method(&method) {
-                    self.push(call.method.span(), ViolationKind::ForbiddenMethodCall { method });
+                    self.push(
+                        call.method.span(),
+                        ViolationKind::ForbiddenMethodCall { method },
+                    );
                 }
                 visit::visit_expr_method_call(self, call);
             }
@@ -537,7 +546,10 @@ mod tests {
             }
         "#;
         let v = check(src);
-        assert!(v.is_empty(), "expected test items to be skipped, got: {v:?}");
+        assert!(
+            v.is_empty(),
+            "expected test items to be skipped, got: {v:?}"
+        );
     }
 
     #[test]

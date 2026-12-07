@@ -110,7 +110,13 @@ pub fn run_mcdc(workspace_root: &Path, selected_crates: &[&str]) -> Result<(), S
     let mut cov_cmd = Command::new("cargo");
     cov_cmd
         .current_dir(workspace_root)
-        .args(["+nightly", "llvm-cov", "--branch", "--json", "--output-path"])
+        .args([
+            "+nightly",
+            "llvm-cov",
+            "--branch",
+            "--json",
+            "--output-path",
+        ])
         .arg(&report_path);
     for krate in selected_crates {
         cov_cmd.args(["-p", krate]);
@@ -126,8 +132,12 @@ pub fn run_mcdc(workspace_root: &Path, selected_crates: &[&str]) -> Result<(), S
         ));
     }
 
-    let json_text = fs::read_to_string(&report_path)
-        .map_err(|e| format!("failed to read coverage JSON {}: {e}", report_path.display()))?;
+    let json_text = fs::read_to_string(&report_path).map_err(|e| {
+        format!(
+            "failed to read coverage JSON {}: {e}",
+            report_path.display()
+        )
+    })?;
     let _ = fs::remove_file(&report_path);
 
     let (summaries, failures) =

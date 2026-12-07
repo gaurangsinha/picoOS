@@ -32,7 +32,10 @@ impl EnvProbe for SystemProbe {
         if program == "rustc" && self.is_simulated_missing("rustc") {
             return Err("simulated missing rustc".to_string());
         }
-        if program == "cargo" && args.contains(&"llvm-cov") && self.is_simulated_missing("cargo-llvm-cov") {
+        if program == "cargo"
+            && args.contains(&"llvm-cov")
+            && self.is_simulated_missing("cargo-llvm-cov")
+        {
             return Err("simulated missing cargo-llvm-cov".to_string());
         }
         if program == "cargo" && self.is_simulated_missing("cargo") {
@@ -58,7 +61,11 @@ impl EnvProbe for SystemProbe {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(if stderr.is_empty() {
-                format!("`{program} {}` exited with {}", args.join(" "), output.status)
+                format!(
+                    "`{program} {}` exited with {}",
+                    args.join(" "),
+                    output.status
+                )
             } else {
                 stderr
             });
@@ -119,7 +126,10 @@ pub fn check_all(probe: &dyn EnvProbe) -> Vec<CheckResult> {
     results.push(cargo_res);
 
     // 3. thumbv6m-none-eabi target
-    let target_res = match probe.run("rustup", &["target", "list", "--toolchain", "nightly", "--installed"]) {
+    let target_res = match probe.run(
+        "rustup",
+        &["target", "list", "--toolchain", "nightly", "--installed"],
+    ) {
         Ok(out) if out.lines().any(|l| l.trim() == "thumbv6m-none-eabi") => CheckResult {
             name: "thumbv6m-none-eabi",
             ok: true,
@@ -142,7 +152,10 @@ pub fn check_all(probe: &dyn EnvProbe) -> Vec<CheckResult> {
     results.push(target_res);
 
     // 4. llvm-tools-preview component
-    let comp_res = match probe.run("rustup", &["component", "list", "--toolchain", "nightly", "--installed"]) {
+    let comp_res = match probe.run(
+        "rustup",
+        &["component", "list", "--toolchain", "nightly", "--installed"],
+    ) {
         Ok(out) => {
             let found = out
                 .lines()
@@ -207,7 +220,11 @@ fn find_and_check_llvm_cov(probe: &dyn EnvProbe) -> CheckResult {
             .find_map(|l| l.strip_prefix("host:"))
             .map(str::trim)
         {
-            let bin_name = if cfg!(windows) { "llvm-cov.exe" } else { "llvm-cov" };
+            let bin_name = if cfg!(windows) {
+                "llvm-cov.exe"
+            } else {
+                "llvm-cov"
+            };
             candidates.push(
                 PathBuf::from(sysroot)
                     .join("lib")
@@ -314,7 +331,8 @@ mod tests {
                 "rustc +nightly -vV".into(),
                 Ok("rustc 1.99.0-nightly\nhost: aarch64-apple-darwin\n".into()),
             );
-            let llvm_cov_path = PathBuf::from("/mock/sysroot/lib/rustlib/aarch64-apple-darwin/bin/llvm-cov");
+            let llvm_cov_path =
+                PathBuf::from("/mock/sysroot/lib/rustlib/aarch64-apple-darwin/bin/llvm-cov");
             outputs.insert(
                 format!("{} --version", llvm_cov_path.display()),
                 Ok("LLVM version 21.0.0".into()),
@@ -364,9 +382,15 @@ mod tests {
             Ok("aarch64-apple-darwin\n".into()),
         );
         let results = check_all(&probe);
-        let target = results.iter().find(|r| r.name == "thumbv6m-none-eabi").unwrap();
+        let target = results
+            .iter()
+            .find(|r| r.name == "thumbv6m-none-eabi")
+            .unwrap();
         assert!(!target.ok);
-        assert!(target.hint.unwrap().contains("rustup target add thumbv6m-none-eabi"));
+        assert!(target
+            .hint
+            .unwrap()
+            .contains("rustup target add thumbv6m-none-eabi"));
     }
 
     #[test]
@@ -391,7 +415,10 @@ mod tests {
         );
         probe.existing_files.clear();
         let results = check_all(&probe);
-        let comp = results.iter().find(|r| r.name == "llvm-tools-preview").unwrap();
+        let comp = results
+            .iter()
+            .find(|r| r.name == "llvm-tools-preview")
+            .unwrap();
         let bin = results.iter().find(|r| r.name == "llvm-cov").unwrap();
         assert!(!comp.ok);
         assert!(!bin.ok);

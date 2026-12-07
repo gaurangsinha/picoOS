@@ -22,7 +22,7 @@ Goal: Establish the Rust Cargo workspace, `#![no_std]` lint rules, RP2040 cross-
   - **Scope:** Wire `cargo xtask mcdc` to run in sequence: (1) AST structural MC/DC check, (2) `cargo +nightly llvm-cov --branch --json` across all core OS crates failing if **any** crate has `< 100.00%` line, region, function, or branch coverage, and (3) `cargo check --target thumbv6m-none-eabi` across core crates. Emit an easy-to-read per-crate summary table and uncovered-branch diagnostics on failure.
   - **Measurable Outcome:** `cargo xtask mcdc` runs end-to-end, exits `0` on the trivial initial core crates, and fails with a non-zero exit code when tested against a deliberately uncovered branch fixture.
 
-- [ ] **P0-05: `.gitignore` & GitHub Actions CI Workflow**
+- [x] **P0-05: `.gitignore` & GitHub Actions CI Workflow**
   - **Dependencies:** P0-04
   - **Scope:** Add `.gitignore` (excluding `/target`, `.profraw`, `.profdata`, virtual flash images, UF2 build artifacts) and `.github/workflows/ci.yml` running `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo xtask mcdc`, and `cargo check --target thumbv6m-none-eabi`.
   - **Measurable Outcome:** Running the exact four CI commands locally exits `0`, and `git status` shows no untracked build artifacts.

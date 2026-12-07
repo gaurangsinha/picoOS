@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+*.profraw
+*.profdata
+*.uf2
+.pico-sim-flash.bin
+coverage.json
+lcov.info
+.DS_Store
