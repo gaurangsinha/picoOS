@@ -1,0 +1,8 @@
+[package]
+name = "pico-flashfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

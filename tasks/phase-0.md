@@ -7,7 +7,7 @@ Goal: Establish the Rust Cargo workspace, `#![no_std]` lint rules, RP2040 cross-
   - **Scope:** Add `rust-toolchain.toml` (pinning nightly with `llvm-tools-preview` and `thumbv6m-none-eabi` target) and implement `cargo xtask check-env` to verify `rustc`, `cargo`, `thumbv6m-none-eabi`, `llvm-cov`, and `cargo-llvm-cov` availability and print exact remediation commands if anything is missing.
   - **Measurable Outcome:** `cargo xtask check-env` exits `0` locally and reports present versions for `rustc +nightly`, `thumbv6m-none-eabi`, `llvm-tools-preview`, and `cargo-llvm-cov`; simulating a missing tool returns a non-zero exit code with a clear install hint.
 
-- [ ] **P0-02: Cargo Workspace, Lint Policy & `#![no_std]` Crate Skeleton**
+- [x] **P0-02: Cargo Workspace, Lint Policy & `#![no_std]` Crate Skeleton**
   - **Dependencies:** P0-01
   - **Scope:** Create root `Cargo.toml` workspace containing `crates/pico-hal-traits`, `crates/pico-exec`, `crates/pico-pipe`, `crates/pico-flashfs`, `crates/pico-vfs`, `crates/pico-shell`, `crates/pico-tools`, `crates/pico-net-svc`, `crates/pico-kernel`, `crates/pico-sim`, `firmware/pico-w-bsp`, and `xtask`. Configure workspace Clippy/Rustc lints denying `unwrap_used`, `expect_used`, `panic`, `todo`, `unreachable`, and `indexing_slicing` in core `#![no_std]` crates, and verify `no_std` compilation without `alloc`.
   - **Measurable Outcome:** `cargo check --workspace` passes on host and `cargo check --target thumbv6m-none-eabi -p pico-hal-traits -p pico-exec -p pico-pipe -p pico-flashfs -p pico-vfs -p pico-shell -p pico-tools -p pico-net-svc -p pico-kernel` exits `0` with zero warnings.

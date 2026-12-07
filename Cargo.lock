@@ -3,5 +3,49 @@
 version = 4
 
 [[package]]
+name = "pico-exec"
+version = "0.1.0"
+
+[[package]]
+name = "pico-flashfs"
+version = "0.1.0"
+
+[[package]]
+name = "pico-hal-traits"
+version = "0.1.0"
+
+[[package]]
+name = "pico-kernel"
+version = "0.1.0"
+
+[[package]]
+name = "pico-net-svc"
+version = "0.1.0"
+
+[[package]]
+name = "pico-pipe"
+version = "0.1.0"
+
+[[package]]
+name = "pico-shell"
+version = "0.1.0"
+
+[[package]]
+name = "pico-sim"
+version = "0.1.0"
+
+[[package]]
+name = "pico-tools"
+version = "0.1.0"
+
+[[package]]
+name = "pico-vfs"
+version = "0.1.0"
+
+[[package]]
+name = "pico-w-bsp"
+version = "0.1.0"
+
+[[package]]
 name = "xtask"
 version = "0.1.0"
