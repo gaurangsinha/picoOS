@@ -108,12 +108,22 @@ struct EvalFrame<T> {
     capture: CaptureSink,
 }
 
+const EMPTY_REDIR: StageRedir = StageRedir {
+    has_stdin: false,
+    stdin_buf: [0; MAX_PATH_LEN],
+    stdin_len: 0,
+    has_stdout: false,
+    stdout_append: false,
+    stdout_buf: [0; MAX_PATH_LEN],
+    stdout_len: 0,
+};
+
 impl<T> EvalFrame<T> {
-    fn from_line(line: ParsedLine, last_status: u8) -> Self {
-        let mut frame = Self {
-            line,
+    const fn empty() -> Self {
+        Self {
+            line: ParsedLine::new(),
             item_idx: 0,
-            last_status,
+            last_status: 0,
             phase: FramePhase::Expanding,
             stage_idx: 0,
             field: None,
@@ -122,24 +132,28 @@ impl<T> EvalFrame<T> {
             word_len: 0,
             expanded_cmd: ExpandedCommand::new(),
             built_tasks: [const { None }; MAX_PIPELINE_STAGES],
-            redirs: [StageRedir {
-                has_stdin: false,
-                stdin_buf: [0; MAX_PATH_LEN],
-                stdin_len: 0,
-                has_stdout: false,
-                stdout_append: false,
-                stdout_buf: [0; MAX_PATH_LEN],
-                stdout_len: 0,
-            }; MAX_PIPELINE_STAGES],
+            redirs: [EMPTY_REDIR; MAX_PIPELINE_STAGES],
             sub_run: PipelineRun {
                 stages: [const { None }; MAX_PIPELINE_STAGES],
                 stage_count: 0,
                 last_exit: 0,
             },
             capture: CaptureSink::new(),
-        };
-        frame.reset_stage_cursor(0);
-        frame
+        }
+    }
+
+    fn reset_with_line(&mut self, line: ParsedLine, last_status: u8) {
+        self.line = line;
+        self.item_idx = 0;
+        self.last_status = last_status;
+        self.phase = FramePhase::Expanding;
+        self.sub_run.stage_count = 0;
+        self.sub_run.last_exit = 0;
+        for slot in &mut self.sub_run.stages {
+            *slot = None;
+        }
+        self.capture = CaptureSink::new();
+        self.reset_pipeline_cursors();
     }
 
     fn reset_pipeline_cursors(&mut self) {
@@ -223,28 +237,40 @@ impl<T> EvalFrame<T> {
 
 struct ActiveEval<T> {
     root: EvalFrame<T>,
-    sub1: Option<EvalFrame<T>>,
-    sub2: Option<EvalFrame<T>>,
+    sub1_active: bool,
+    sub1: EvalFrame<T>,
+    sub2_active: bool,
+    sub2: EvalFrame<T>,
 }
 
 impl<T> ActiveEval<T> {
-    fn new(line: ParsedLine, last_status: u8) -> Self {
+    const fn new_empty() -> Self {
         Self {
-            root: EvalFrame::from_line(line, last_status),
-            sub1: None,
-            sub2: None,
+            root: EvalFrame::empty(),
+            sub1_active: false,
+            sub1: EvalFrame::empty(),
+            sub2_active: false,
+            sub2: EvalFrame::empty(),
         }
+    }
+
+    fn reset_root(&mut self, line: ParsedLine, last_status: u8) {
+        self.sub1_active = false;
+        self.sub2_active = false;
+        self.root.reset_with_line(line, last_status);
     }
 
     fn cancel_all<H: HalBundle>(&mut self, vfs: &mut Vfs, pipes: &PipePool, timers: &TimerQueue)
     where
         T: StageTask<H>,
     {
-        if let Some(mut f2) = self.sub2.take() {
-            cancel_frame(&mut f2, vfs, pipes, timers);
+        if self.sub2_active {
+            self.sub2_active = false;
+            cancel_frame(&mut self.sub2, vfs, pipes, timers);
         }
-        if let Some(mut f1) = self.sub1.take() {
-            cancel_frame(&mut f1, vfs, pipes, timers);
+        if self.sub1_active {
+            self.sub1_active = false;
+            cancel_frame(&mut self.sub1, vfs, pipes, timers);
         }
         cancel_frame(&mut self.root, vfs, pipes, timers);
     }
@@ -275,7 +301,8 @@ enum StepSignal {
 pub struct Shell<T> {
     env: EnvTable,
     jobs: JobTable<T>,
-    active: Option<ActiveEval<T>>,
+    active_running: bool,
+    active: ActiveEval<T>,
     script: Option<ScriptState>,
 }
 
@@ -291,7 +318,8 @@ impl<T> Shell<T> {
         Self {
             env: EnvTable::new(),
             jobs: JobTable::new(),
-            active: None,
+            active_running: false,
+            active: ActiveEval::new_empty(),
             script: None,
         }
     }
@@ -318,7 +346,7 @@ impl<T> Shell<T> {
 
     /// Returns true if a line, script, or foreground pipeline job is currently active.
     pub fn is_busy(&self) -> bool {
-        let fg = self.active.is_some() || self.script.is_some();
+        let fg = self.active_running || self.script.is_some();
         fg || self.jobs.has_foreground()
     }
 
@@ -344,7 +372,8 @@ impl<T> Shell<T> {
             return Err(ShellError::JobTableFull);
         }
         let line = parse_line(input)?;
-        self.active = Some(ActiveEval::new(line, self.env.last_status()));
+        self.active.reset_root(line, self.env.last_status());
+        self.active_running = true;
         Ok(())
     }
 
@@ -362,8 +391,9 @@ impl<T> Shell<T> {
         if self.jobs.cancel_foreground(vfs, pipes, timers) {
             had_fg = true;
         }
-        if let Some(mut act) = self.active.take() {
-            act.cancel_all(vfs, pipes, timers);
+        if self.active_running {
+            self.active_running = false;
+            self.active.cancel_all(vfs, pipes, timers);
             had_fg = true;
         }
         if let Some(script) = self.script.take() {
@@ -422,12 +452,13 @@ impl<T> Shell<T> {
                 self.script = Some(script);
             }
 
-            if let Some(mut act) = self.active.take() {
+            if self.active_running {
                 if let Some(fg_exit) = job_out.foreground_exit {
                     self.env.set_last_status(fg_exit);
-                    act.root.last_status = fg_exit;
-                    advance_after_item(&mut act.root, fg_exit);
-                    if act.root.item_idx >= act.root.line.item_count() {
+                    self.active.root.last_status = fg_exit;
+                    advance_after_item(&mut self.active.root, fg_exit);
+                    if self.active.root.item_idx >= self.active.root.line.item_count() {
+                        self.active_running = false;
                         if let Some(script) = self.script.as_mut() {
                             script.record_exit_status(fg_exit);
                             continue;
@@ -435,14 +466,15 @@ impl<T> Shell<T> {
                         return Ok(ShellPoll::Completed(fg_exit));
                     }
                 } else if job_out.foreground_active {
-                    self.active = Some(act);
                     return Ok(ShellPoll::Pending);
                 }
 
                 let mut started_fh = None;
                 let script_active = self.script.is_some();
-                let step_res = self.drive_active_eval(
-                    &mut act,
+                let step_res = drive_active_eval(
+                    &mut self.active,
+                    &mut self.env,
+                    &mut self.jobs,
                     factory,
                     vfs,
                     reborrow_etc(&mut etc),
@@ -458,6 +490,7 @@ impl<T> Shell<T> {
 
                 match step_res {
                     Ok(Some(final_code)) => {
+                        self.active_running = false;
                         self.env.set_last_status(final_code);
                         if let Some(fh) = started_fh {
                             self.script = Some(ScriptState::new(fh));
@@ -470,15 +503,15 @@ impl<T> Shell<T> {
                         return Ok(ShellPoll::Completed(final_code));
                     }
                     Ok(None) => {
-                        let is_waiting = act.root.phase == FramePhase::WaitingPipeline;
-                        self.active = Some(act);
+                        let is_waiting = self.active.root.phase == FramePhase::WaitingPipeline;
                         if is_waiting {
                             continue;
                         }
                         return Ok(ShellPoll::Pending);
                     }
                     Err(err) => {
-                        act.cancel_all(vfs, pipes, dev.timers);
+                        self.active_running = false;
+                        self.active.cancel_all(vfs, pipes, dev.timers);
                         self.env.set_last_status(1);
                         if let Some(script) = self.script.as_mut() {
                             script.record_line_error(err.as_str());
@@ -501,7 +534,8 @@ impl<T> Shell<T> {
                     let text = script.line_str(len);
                     match parse_line(text) {
                         Ok(parsed) => {
-                            self.active = Some(ActiveEval::new(parsed, self.env.last_status()));
+                            self.active.reset_root(parsed, self.env.last_status());
+                            self.active_running = true;
                         }
                         Err(ParseError::EmptyInput) => {}
                         Err(pe) => {
@@ -543,121 +577,124 @@ impl<T> Shell<T> {
             }
         }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn drive_active_eval<'m, H, F>(
-        &mut self,
-        act: &mut ActiveEval<T>,
-        factory: &F,
-        vfs: &mut Vfs,
-        mut etc: Option<&mut (dyn MountFs + 'm)>,
-        dev: &mut DevContext<'_, H>,
-        pipes: &PipePool,
-        mut script_slot: Option<&mut Option<FileHandle>>,
-        cx: &mut Context<'_>,
-    ) -> Result<Option<u8>, ShellError>
-    where
-        H: HalBundle,
-        T: StageTask<H>,
-        F: CommandFactory<H, Task = T>,
-    {
-        loop {
-            if let (Some(sub1), Some(sub2)) = (&mut act.sub1, &mut act.sub2) {
-                match step_frame(
-                    sub2,
-                    2,
-                    &mut self.env,
-                    &mut self.jobs,
-                    factory,
-                    vfs,
-                    reborrow_etc(&mut etc),
-                    dev,
-                    pipes,
-                    None,
-                    cx,
-                )? {
-                    StepSignal::Continue => continue,
-                    StepSignal::Pending => return Ok(None),
-                    StepSignal::PushSub(_) => return Err(ShellError::SubstDepthExceeded),
-                    StepSignal::FrameFinished(_) => {
-                        let captured = sub2.capture.trimmed_str();
-                        let mut tmp = [0u8; MAX_CAPTURE_BYTES];
-                        let len = captured.len();
-                        copy_bytes_into(&mut tmp, captured.as_bytes());
-                        let slice = tmp.get(..len).unwrap_or(&[]);
-                        append_slice(&mut sub1.word_buf, &mut sub1.word_len, slice)?;
-                        sub1.part_idx += 1;
-                        act.sub2 = None;
-                        continue;
-                    }
-                }
-            }
-
-            if let Some(sub1) = &mut act.sub1 {
-                match step_frame(
-                    sub1,
-                    1,
-                    &mut self.env,
-                    &mut self.jobs,
-                    factory,
-                    vfs,
-                    reborrow_etc(&mut etc),
-                    dev,
-                    pipes,
-                    None,
-                    cx,
-                )? {
-                    StepSignal::Continue => continue,
-                    StepSignal::Pending => return Ok(None),
-                    StepSignal::PushSub(span) => {
-                        if let Some(inner_line) = parse_subst_span(&sub1.line, span)? {
-                            let inherited_status = sub1.last_status;
-                            act.sub2 = Some(EvalFrame::from_line(inner_line, inherited_status));
-                        } else {
-                            sub1.part_idx += 1;
-                        }
-                        continue;
-                    }
-                    StepSignal::FrameFinished(_) => {
-                        let captured = sub1.capture.trimmed_str();
-                        let mut tmp = [0u8; MAX_CAPTURE_BYTES];
-                        let len = captured.len();
-                        copy_bytes_into(&mut tmp, captured.as_bytes());
-                        let slice = tmp.get(..len).unwrap_or(&[]);
-                        append_slice(&mut act.root.word_buf, &mut act.root.word_len, slice)?;
-                        act.root.part_idx += 1;
-                        act.sub1 = None;
-                        continue;
-                    }
-                }
-            }
-
+#[allow(clippy::too_many_arguments)]
+fn drive_active_eval<'m, H, F, T>(
+    act: &mut ActiveEval<T>,
+    env: &mut EnvTable,
+    jobs: &mut JobTable<T>,
+    factory: &F,
+    vfs: &mut Vfs,
+    mut etc: Option<&mut (dyn MountFs + 'm)>,
+    dev: &mut DevContext<'_, H>,
+    pipes: &PipePool,
+    mut script_slot: Option<&mut Option<FileHandle>>,
+    cx: &mut Context<'_>,
+) -> Result<Option<u8>, ShellError>
+where
+    H: HalBundle,
+    T: StageTask<H>,
+    F: CommandFactory<H, Task = T>,
+{
+    loop {
+        if act.sub2_active {
             match step_frame(
-                &mut act.root,
-                0,
-                &mut self.env,
-                &mut self.jobs,
+                &mut act.sub2,
+                2,
+                env,
+                jobs,
                 factory,
                 vfs,
                 reborrow_etc(&mut etc),
                 dev,
                 pipes,
-                script_slot.as_deref_mut(),
+                None,
+                cx,
+            )? {
+                StepSignal::Continue => continue,
+                StepSignal::Pending => return Ok(None),
+                StepSignal::PushSub(_) => return Err(ShellError::SubstDepthExceeded),
+                StepSignal::FrameFinished(_) => {
+                    let captured = act.sub2.capture.trimmed_str();
+                    let mut tmp = [0u8; MAX_CAPTURE_BYTES];
+                    let len = captured.len();
+                    copy_bytes_into(&mut tmp, captured.as_bytes());
+                    let slice = tmp.get(..len).unwrap_or(&[]);
+                    append_slice(&mut act.sub1.word_buf, &mut act.sub1.word_len, slice)?;
+                    act.sub1.part_idx += 1;
+                    act.sub2_active = false;
+                    continue;
+                }
+            }
+        }
+
+        if act.sub1_active {
+            match step_frame(
+                &mut act.sub1,
+                1,
+                env,
+                jobs,
+                factory,
+                vfs,
+                reborrow_etc(&mut etc),
+                dev,
+                pipes,
+                None,
                 cx,
             )? {
                 StepSignal::Continue => continue,
                 StepSignal::Pending => return Ok(None),
                 StepSignal::PushSub(span) => {
-                    if let Some(inner_line) = parse_subst_span(&act.root.line, span)? {
-                        let inherited_status = act.root.last_status;
-                        act.sub1 = Some(EvalFrame::from_line(inner_line, inherited_status));
+                    if let Some(inner_line) = parse_subst_span(&act.sub1.line, span)? {
+                        let inherited_status = act.sub1.last_status;
+                        act.sub2.reset_with_line(inner_line, inherited_status);
+                        act.sub2_active = true;
                     } else {
-                        act.root.part_idx += 1;
+                        act.sub1.part_idx += 1;
                     }
                     continue;
                 }
-                StepSignal::FrameFinished(code) => return Ok(Some(code)),
+                StepSignal::FrameFinished(_) => {
+                    let captured = act.sub1.capture.trimmed_str();
+                    let mut tmp = [0u8; MAX_CAPTURE_BYTES];
+                    let len = captured.len();
+                    copy_bytes_into(&mut tmp, captured.as_bytes());
+                    let slice = tmp.get(..len).unwrap_or(&[]);
+                    append_slice(&mut act.root.word_buf, &mut act.root.word_len, slice)?;
+                    act.root.part_idx += 1;
+                    act.sub1_active = false;
+                    continue;
+                }
             }
+        }
+
+        match step_frame(
+            &mut act.root,
+            0,
+            env,
+            jobs,
+            factory,
+            vfs,
+            reborrow_etc(&mut etc),
+            dev,
+            pipes,
+            script_slot.as_deref_mut(),
+            cx,
+        )? {
+            StepSignal::Continue => continue,
+            StepSignal::Pending => return Ok(None),
+            StepSignal::PushSub(span) => {
+                if let Some(inner_line) = parse_subst_span(&act.root.line, span)? {
+                    let inherited_status = act.root.last_status;
+                    act.sub1.reset_with_line(inner_line, inherited_status);
+                    act.sub1_active = true;
+                } else {
+                    act.root.part_idx += 1;
+                }
+                continue;
+            }
+            StepSignal::FrameFinished(code) => return Ok(Some(code)),
         }
     }
 }

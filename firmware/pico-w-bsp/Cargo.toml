@@ -14,6 +14,7 @@ path = "src/main.rs"
 [target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
 cortex-m = "0.7.6"
 cortex-m-rt = "0.7"
+critical-section = "1.2.0"
 embassy-rp = { version = "0.10.0", features = [
     "rp2040",
     "boot2-w25q080",
@@ -23,8 +24,13 @@ embassy-rp = { version = "0.10.0", features = [
     "unstable-pac",
     "rom-func-cache",
 ] }
-embassy-time = "0.5.2"
+embassy-time = { version = "0.5.2", features = ["generic-queue-8"] }
+embassy-time-driver = "0.2"
+embassy-usb = { version = "0.6.0", default-features = false }
 rp-pac = { version = "7.0.0", features = ["rp2040"] }
+pico-hal-traits = { path = "../../crates/pico-hal-traits" }
+pico-exec = { path = "../../crates/pico-exec" }
+pico-kernel = { path = "../../crates/pico-kernel" }
 
 [lints]
 workspace = true

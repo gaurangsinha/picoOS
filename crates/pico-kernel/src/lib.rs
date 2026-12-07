@@ -39,20 +39,20 @@ pub struct PicoKernel<H: HalBundle> {
 
 impl<H: HalBundle> PicoKernel<H> {
     /// Creates a kernel instance mounting `/bin` tools, `/etc` flashfs (when flash has >= 2 sectors), and USB-CDC TTY.
-    pub fn new(mut hal: H) -> Self {
-        let mut vfs = Vfs::new(TOOL_NAMES);
-        if hal.flash().total_size() >= FLASH_SECTOR_SIZE * 2 {
-            let _ = vfs.mount_etc(hal.flash_mut());
-        }
-        Self {
+    pub fn new(hal: H) -> Self {
+        let mut kernel = Self {
             hal,
-            vfs,
+            vfs: Vfs::new(TOOL_NAMES),
             pipes: PipePool::new(),
             timers: TimerQueue::new(),
             shell: Shell::new(),
             tty: VirtualTty::new(),
             eof: false,
+        };
+        if kernel.hal.flash().total_size() >= FLASH_SECTOR_SIZE * 2 {
+            let _ = kernel.vfs.mount_etc(kernel.hal.flash_mut());
         }
+        kernel
     }
 
     /// Returns a shared reference to the underlying hardware bundle.
@@ -148,7 +148,10 @@ impl<H: HalBundle> PicoKernel<H> {
             tty: &mut self.tty,
             eof: &mut self.eof,
         };
-        let (step, _) = state.poll_pass(etc, cx);
+        let (step, runnable) = state.poll_pass(etc, cx);
+        if runnable {
+            cx.waker().wake_by_ref();
+        }
         step
     }
 
@@ -1073,5 +1076,30 @@ mod tests {
         assert!(h_out.contains("init.sh: aborted"), "h_out={h_out}");
         assert!(h_out.contains("pico> "), "h_out={h_out}");
         assert!(!kh.shell().is_script_running());
+    }
+
+    #[test]
+    fn kernel_poll_once_wakes_only_when_runnable() {
+        struct CountWake(core::sync::atomic::AtomicUsize);
+        impl std::task::Wake for CountWake {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        let mut k = PicoKernel::new(TestHal::new());
+        k.run_until_idle(None, 8);
+        let _ = k.hal_mut().console.take_tx();
+
+        let counter = std::sync::Arc::new(CountWake(core::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let _ = k.poll_once(None, &mut cx);
+        assert_eq!(counter.0.load(core::sync::atomic::Ordering::Relaxed), 0);
+
+        k.hal_mut().console.push_input(b"echo hi\r");
+        let _ = k.poll_once(None, &mut cx);
+        assert_eq!(counter.0.load(core::sync::atomic::Ordering::Relaxed), 1);
     }
 }
