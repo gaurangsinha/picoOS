@@ -1,8 +1,10 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pico_hal_traits::{
@@ -17,6 +19,7 @@ const NUM_USER_GPIOS: usize = 29;
 const NUM_PWM_CHANNELS: usize = 8;
 const SIM_FLASH_BYTES: usize = 1024 * 1024;
 const CTRL_RS_DUMP_BYTE: u8 = 0x1D;
+const CTRL_RS_SIM_CMD_BYTE: u8 = 0x1E;
 
 /// Host monotonic and wall clock backing `/dev/clock/*`.
 pub struct SimClock {
@@ -67,6 +70,8 @@ impl Clock for SimClock {
 pub struct SimGpio {
     pins: [(GpioMode, GpioLevel); NUM_USER_GPIOS],
     wl0: GpioLevel,
+    edges: [VecDeque<GpioEdge>; NUM_USER_GPIOS],
+    edge_wakers: [Option<Waker>; NUM_USER_GPIOS],
 }
 
 impl SimGpio {
@@ -75,7 +80,28 @@ impl SimGpio {
         Self {
             pins: [(GpioMode::Input, GpioLevel::Low); NUM_USER_GPIOS],
             wl0: GpioLevel::Low,
+            edges: [const { VecDeque::new() }; NUM_USER_GPIOS],
+            edge_wakers: [const { None }; NUM_USER_GPIOS],
         }
+    }
+
+    /// Injects a virtual rising or falling edge on user pin `0..=28` and wakes any waiter.
+    pub fn inject_edge(&mut self, pin: u8, edge: GpioEdge) -> Result<(), HalError> {
+        let idx = usize::from(pin);
+        let slot = self.pins.get_mut(idx).ok_or(HalError::InvalidPin)?;
+        slot.1 = match edge {
+            GpioEdge::Rising => GpioLevel::High,
+            GpioEdge::Falling => GpioLevel::Low,
+        };
+        if let Some(queue) = self.edges.get_mut(idx) {
+            queue.push_back(edge);
+        }
+        if let Some(wslot) = self.edge_wakers.get_mut(idx) {
+            if let Some(waker) = wslot.take() {
+                waker.wake();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -140,14 +166,26 @@ impl GpioBank for SimGpio {
     fn poll_edge(
         &mut self,
         pin: GpioPin,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Result<GpioEdge, HalError>> {
-        if let GpioPin::User(n) = pin {
-            if self.pins.get(usize::from(n)).is_none() {
-                return Poll::Ready(Err(HalError::InvalidPin));
+        match pin {
+            GpioPin::User(n) => {
+                let idx = usize::from(n);
+                if self.pins.get(idx).is_none() {
+                    return Poll::Ready(Err(HalError::InvalidPin));
+                }
+                if let Some(queue) = self.edges.get_mut(idx) {
+                    if let Some(edge) = queue.pop_front() {
+                        return Poll::Ready(Ok(edge));
+                    }
+                }
+                if let Some(wslot) = self.edge_wakers.get_mut(idx) {
+                    *wslot = Some(cx.waker().clone());
+                }
+                Poll::Pending
             }
+            GpioPin::WlLed => Poll::Pending,
         }
-        Poll::Pending
     }
 }
 
@@ -249,17 +287,61 @@ impl AdcBank for SimAdc {
     }
 }
 
-/// 1 MiB in-RAM NOR flash simulator enforcing page-program and 4 KiB sector-erase rules.
+/// 1 MiB NOR flash simulator (optionally file-backed) enforcing page-program and 4 KiB sector-erase rules.
 pub struct SimFlash {
     bytes: Vec<u8>,
+    backing: Option<PathBuf>,
 }
 
 impl SimFlash {
-    /// Creates an erased (`0xFF`) 1 MiB flash region.
+    /// Creates an erased (`0xFF`) in-memory 1 MiB flash region.
     pub fn new() -> Self {
         Self {
             bytes: vec![FLASH_ERASED_BYTE; SIM_FLASH_BYTES],
+            backing: None,
         }
+    }
+
+    /// Loads a 1 MiB flash image from `path`, creating an erased image if absent.
+    pub fn open_or_create(path: PathBuf) -> std::io::Result<Self> {
+        let bytes = if path.exists() {
+            let mut existing = fs::read(&path)?;
+            if existing.len() != SIM_FLASH_BYTES {
+                existing.resize(SIM_FLASH_BYTES, FLASH_ERASED_BYTE);
+                fs::write(&path, &existing)?;
+            }
+            existing
+        } else {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            let fresh = vec![FLASH_ERASED_BYTE; SIM_FLASH_BYTES];
+            fs::write(&path, &fresh)?;
+            fresh
+        };
+        Ok(Self {
+            bytes,
+            backing: Some(path),
+        })
+    }
+
+    fn flush_range(&self, offset: usize, len: usize) -> Result<(), HalError> {
+        let Some(path) = &self.backing else {
+            return Ok(());
+        };
+        let end = offset.saturating_add(len);
+        let slice = self.bytes.get(offset..end).ok_or(HalError::OutOfBounds)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|_| HalError::IoError)?;
+        file.seek(SeekFrom::Start(offset as u64))
+            .map_err(|_| HalError::IoError)?;
+        file.write_all(slice).map_err(|_| HalError::IoError)?;
+        file.flush().map_err(|_| HalError::IoError)?;
+        Ok(())
     }
 }
 
@@ -292,7 +374,7 @@ impl FlashDevice for SimFlash {
         for (d, &s) in dst.iter_mut().zip(data.iter()) {
             *d &= s;
         }
-        Ok(())
+        self.flush_range(offset, data.len())
     }
 
     fn erase_sector(&mut self, offset: usize) -> Result<(), HalError> {
@@ -303,7 +385,7 @@ impl FlashDevice for SimFlash {
             .get_mut(offset..end)
             .ok_or(HalError::OutOfBounds)?;
         dst.fill(FLASH_ERASED_BYTE);
-        Ok(())
+        self.flush_range(offset, FLASH_SECTOR_SIZE)
     }
 }
 
@@ -461,10 +543,11 @@ impl NetControl for SimNet {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SimRxEvent {
     Byte(u8),
     DumpState,
+    SimCmd(String),
     Eof,
 }
 
@@ -472,12 +555,13 @@ enum SimRxEvent {
 pub struct SimConsole {
     rx: Receiver<SimRxEvent>,
     buffered: VecDeque<u8>,
+    sim_cmds: VecDeque<String>,
     dump_requested: bool,
     eof_seen: bool,
 }
 
 impl SimConsole {
-    /// Spawns a background reader thread on `std::io::stdin()` forwarding bytes and `Ctrl-]` dumps.
+    /// Spawns a background reader thread on `std::io::stdin()` forwarding bytes, `Ctrl-]`, and `Ctrl-^` sim commands.
     pub fn spawn_stdio() -> Self {
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
@@ -485,14 +569,43 @@ impl SimConsole {
             .spawn(move || {
                 let mut stdin = std::io::stdin().lock();
                 let mut buf = [0u8; 64];
+                let mut in_cmd = false;
+                let mut cmd_buf: Vec<u8> = Vec::new();
                 loop {
                     match stdin.read(&mut buf) {
                         Ok(0) | Err(_) => {
+                            if in_cmd && !cmd_buf.is_empty() {
+                                let line = String::from_utf8_lossy(&cmd_buf).trim().to_owned();
+                                if !line.is_empty() {
+                                    let _ = tx.send(SimRxEvent::SimCmd(line));
+                                }
+                            }
                             let _ = tx.send(SimRxEvent::Eof);
                             break;
                         }
                         Ok(n) => {
                             for &b in buf.iter().take(n) {
+                                if in_cmd {
+                                    if b == b'\n' || b == b'\r' {
+                                        let line =
+                                            String::from_utf8_lossy(&cmd_buf).trim().to_owned();
+                                        cmd_buf.clear();
+                                        in_cmd = false;
+                                        if !line.is_empty()
+                                            && tx.send(SimRxEvent::SimCmd(line)).is_err()
+                                        {
+                                            return;
+                                        }
+                                    } else if cmd_buf.len() < 128 {
+                                        cmd_buf.push(b);
+                                    }
+                                    continue;
+                                }
+                                if b == CTRL_RS_SIM_CMD_BYTE {
+                                    in_cmd = true;
+                                    cmd_buf.clear();
+                                    continue;
+                                }
                                 let ev = if b == CTRL_RS_DUMP_BYTE {
                                     SimRxEvent::DumpState
                                 } else {
@@ -509,6 +622,7 @@ impl SimConsole {
         Self {
             rx,
             buffered: VecDeque::new(),
+            sim_cmds: VecDeque::new(),
             dump_requested: false,
             eof_seen: false,
         }
@@ -520,6 +634,7 @@ impl SimConsole {
         Self {
             rx,
             buffered: VecDeque::new(),
+            sim_cmds: VecDeque::new(),
             dump_requested: false,
             eof_seen: false,
         }
@@ -530,6 +645,7 @@ impl SimConsole {
             match self.rx.try_recv() {
                 Ok(SimRxEvent::Byte(b)) => self.buffered.push_back(b),
                 Ok(SimRxEvent::DumpState) => self.dump_requested = true,
+                Ok(SimRxEvent::SimCmd(cmd)) => self.sim_cmds.push_back(cmd),
                 Ok(SimRxEvent::Eof) => {
                     self.eof_seen = true;
                     break;
@@ -549,6 +665,12 @@ impl SimConsole {
         let hit = self.dump_requested;
         self.dump_requested = false;
         hit
+    }
+
+    /// Drains any pending `Ctrl-^` (`0x1E`) interactive simulator control commands.
+    pub fn take_sim_cmds(&mut self) -> Vec<String> {
+        self.drain_channel();
+        self.sim_cmds.drain(..).collect()
     }
 
     /// Returns true once stdin reached EOF and all buffered incoming bytes have been delivered.
@@ -611,14 +733,19 @@ pub struct SimHal {
 }
 
 impl SimHal {
-    /// Creates a new interactive host simulator hardware bundle attached to stdin/stdout.
+    /// Creates a new interactive host simulator hardware bundle with fresh in-RAM flash.
     pub fn new() -> Self {
+        Self::with_flash(SimFlash::new())
+    }
+
+    /// Creates a host simulator hardware bundle backed by the provided [`SimFlash`].
+    pub fn with_flash(flash: SimFlash) -> Self {
         Self {
             clock: SimClock::new(),
             gpio: SimGpio::new(),
             pwm: SimPwm::new(),
             adc: SimAdc,
-            flash: SimFlash::new(),
+            flash,
             console: SimConsole::spawn_stdio(),
             entropy: SimEntropy::new(),
             sys: SimSys::new(),
@@ -843,5 +970,58 @@ mod tests {
         assert!(con.take_dump_requested());
         assert!(!con.take_dump_requested());
         assert!(con.is_stdin_done());
+        assert!(con.take_sim_cmds().is_empty());
+
+        // Inject virtual GPIO edge + wake waiter + verify file-backed flash persists across reopen
+        let (waker, woken) = {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            struct FlagWake(Arc<AtomicBool>);
+            impl std::task::Wake for FlagWake {
+                fn wake(self: Arc<Self>) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let flag = Arc::new(AtomicBool::new(false));
+            (Waker::from(Arc::new(FlagWake(flag.clone()))), flag)
+        };
+        let mut edge_cx = Context::from_waker(&waker);
+        assert!(matches!(
+            gpio.poll_edge(GpioPin::User(15), &mut edge_cx),
+            Poll::Pending
+        ));
+        gpio.inject_edge(15, GpioEdge::Rising).unwrap();
+        assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            gpio.poll_edge(GpioPin::User(15), &mut edge_cx),
+            Poll::Ready(Ok(GpioEdge::Rising))
+        ));
+        assert_eq!(gpio.read(GpioPin::User(15)), Ok(GpioLevel::High));
+        assert_eq!(
+            gpio.inject_edge(29, GpioEdge::Falling),
+            Err(HalError::InvalidPin)
+        );
+
+        let flash_path =
+            std::env::temp_dir().join(format!("pico_sim_hal_test_{}.bin", std::process::id()));
+        let _ = fs::remove_file(&flash_path);
+        {
+            let mut f1 = SimFlash::open_or_create(flash_path.clone()).unwrap();
+            f1.program_page(0, &page).unwrap();
+        }
+        {
+            let mut f2 = SimFlash::open_or_create(flash_path.clone()).unwrap();
+            let mut rb = [0u8; 4];
+            f2.read(0, &mut rb).unwrap();
+            assert_eq!(rb, [0x5A; 4]);
+            f2.erase_sector(0).unwrap();
+        }
+        {
+            let f3 = SimFlash::open_or_create(flash_path.clone()).unwrap();
+            let mut rb = [0u8; 4];
+            f3.read(0, &mut rb).unwrap();
+            assert_eq!(rb, [0xFF; 4]);
+        }
+        let _ = fs::remove_file(&flash_path);
     }
 }

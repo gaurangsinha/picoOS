@@ -32,7 +32,7 @@ Goal: Build the power-loss-safe `pico-flashfs` from scratch, mount persistent `/
   - **Scope:** Implement the `sh <path>` built-in to execute line-by-line scripts with `#` comment support, `$VAR` propagation, and non-zero error reporting; hook `PicoKernel::boot()` to execute `/etc/init.sh` automatically if present (continuing safely if missing or failing).
   - **Measurable Outcome:** Kernel boot tests verify `/etc/init.sh` initializes GPIO 22 and launches a background `cat /dev/gpio/15/edge | grep rising | debounce 50 | toggle /dev/gpio/22/val &` pipeline automatically on startup, and that missing/broken `init.sh` never hangs boot; `cargo xtask mcdc` passes at `100.00%`.
 
-- [ ] **P2-07: File-Backed Persistent Flash in Host Simulator (`pico-sim`)**
+- [x] **P2-07: File-Backed Persistent Flash in Host Simulator (`pico-sim`)**
   - **Dependencies:** P2-06
   - **Scope:** Add `--flash <path>` option (defaulting to `.pico-sim-flash.bin`, 1 MB) to `pico-sim` so `/etc` persists across simulator restarts, plus an interactive command/flag to trigger simulated GPIO edge events (`rising`/`falling`) for testing hardware pipelines on macOS.
   - **Measurable Outcome:** An automated test boots `pico-sim --flash <tmp>`, writes `/etc/init.sh`, exits, restarts `pico-sim` on the same flash image, injects a virtual GPIO 15 rising edge, and asserts `/dev/gpio/22/val` toggles from `0` to `1`.
