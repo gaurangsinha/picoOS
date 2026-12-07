@@ -83,6 +83,46 @@ impl TimerQueue {
         self.sleep_until(clock, deadline)
     }
 
+    /// Arms or updates a persistent timer token without requiring a pinned `Sleep` future.
+    pub fn arm_or_update(
+        &self,
+        token: &mut Option<usize>,
+        deadline_us: u64,
+        waker: Waker,
+    ) -> Result<(), ExecError> {
+        if let Some(target_idx) = *token {
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if idx == target_idx && slot.active.get() {
+                    slot.deadline_us.set(deadline_us);
+                    slot.waker.set(Some(waker));
+                    return Ok(());
+                }
+            }
+        }
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if !slot.active.get() {
+                slot.active.set(true);
+                slot.deadline_us.set(deadline_us);
+                slot.waker.set(Some(waker));
+                *token = Some(idx);
+                return Ok(());
+            }
+        }
+        Err(ExecError::TimerFull)
+    }
+
+    /// Cancels a timer previously armed via [`TimerQueue::arm_or_update`].
+    pub fn cancel_token(&self, token: &mut Option<usize>) {
+        if let Some(target_idx) = token.take() {
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if idx == target_idx {
+                    slot.active.set(false);
+                    slot.waker.set(None);
+                }
+            }
+        }
+    }
+
     /// Fires all expired timers (`deadline_us <= now_us`) in strict earliest-deadline order.
     ///
     /// Returns `(fired_count, next_unexpired_deadline_us)`.

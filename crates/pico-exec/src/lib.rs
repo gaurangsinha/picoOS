@@ -507,6 +507,36 @@ mod tests {
             timers.sleep_us(&clock, 1),
             Err(ExecError::TimerFull)
         ));
+        let mut tok = None;
+        assert_eq!(
+            timers.arm_or_update(&mut tok, 100, Waker::noop().clone()),
+            Err(ExecError::TimerFull)
+        );
+        held.clear();
+
+        // arm_or_update allocates, updates existing active slot, cancels cleanly, and reallocates.
+        timers
+            .arm_or_update(&mut tok, 200, Waker::noop().clone())
+            .unwrap();
+        assert_eq!(timers.active_count(), 1);
+        timers
+            .arm_or_update(&mut tok, 300, Waker::noop().clone())
+            .unwrap();
+        assert_eq!(timers.active_count(), 1);
+        timers.cancel_token(&mut tok);
+        assert_eq!(timers.active_count(), 0);
+        timers.cancel_token(&mut tok);
+        timers
+            .arm_or_update(&mut tok, 50, Waker::noop().clone())
+            .unwrap();
+        let (fired_tok, _) = timers.fire_expired(50);
+        assert_eq!(fired_tok, 1);
+        // Re-arm after slot already fired (active == false with stale Some(idx)).
+        timers
+            .arm_or_update(&mut tok, 90, Waker::noop().clone())
+            .unwrap();
+        assert_eq!(timers.active_count(), 1);
+        timers.cancel_token(&mut tok);
     }
 
     #[test]

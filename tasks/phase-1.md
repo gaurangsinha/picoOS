@@ -22,7 +22,7 @@ Goal: Build the custom stackless async executor, bounded async pipes, unified VF
   - **Scope:** Build the `pico-vfs` mount table, canonical path normalizer (`.` / `..` / trailing slashes, path traversal clamping), typed `VfsError` enum, unified async `VfsNode`/`OpenFile` traits, `/bin` virtual directory listing, and a bounded 16 KB `/tmp` RamFS supporting `create`, `truncate`, `append`, `read`, `list`, `stat`, `mkdir`, and `rm`.
   - **Measurable Outcome:** Tests verify path normalization edge cases, `/tmp` read/write/append/truncate/remove, directory listing, `NoSpace` at the 16 KB limit, and `NotFound`/`AlreadyExists`/`InvalidInput` errors; `cargo xtask mcdc -p pico-vfs` passes at `100.00%`.
 
-- [ ] **P1-05: Core `/dev/*` VFS Device Nodes (`pico-vfs`)**
+- [x] **P1-05: Core `/dev/*` VFS Device Nodes (`pico-vfs`)**
   - **Dependencies:** P1-04
   - **Scope:** Wire HAL traits into UTF-8 line-oriented `/dev/*` nodes: `/dev/gpio/0..28/{mode,val,edge}`, `/dev/gpio/wl0/val`, `/dev/pwm/0..7/{freq,duty,enable}`, `/dev/adc/{0..2,temp}`, `/dev/time/{uptime,wall,tick}`, `/dev/console/{usb0,null,zero}`, `/dev/net/wifi/{status,scan,ctl}`, and `/dev/sys/{mem,jobs,reboot}`.
   - **Measurable Outcome:** Using mock HAL implementations, tests read/write every `/dev/*` node (including blocking `edge` and `tick` streams, `null` EOF, `zero` infinite NULs, invalid mode/value rejection, and `mem` telemetry); `cargo xtask mcdc -p pico-vfs` passes at `100.00%`.

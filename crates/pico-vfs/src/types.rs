@@ -117,7 +117,7 @@ impl DirEntry {
     };
 
     /// Constructs a directory entry from a short known ASCII name without validation error.
-    pub(crate) fn from_static(name: &'static str) -> Self {
+    pub(crate) fn from_static(name: &str, kind: NodeKind) -> Self {
         let len = name.len().min(MAX_NAME_LEN);
         let mut buf = [0u8; MAX_NAME_LEN];
         for (dst, &src) in buf.iter_mut().zip(name.as_bytes().iter()).take(len) {
@@ -126,7 +126,7 @@ impl DirEntry {
         Self {
             name: buf,
             name_len: len,
-            kind: NodeKind::Directory,
+            kind,
             size: 0,
         }
     }

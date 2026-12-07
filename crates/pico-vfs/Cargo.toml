@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+pico-exec = { path = "../pico-exec" }
 pico-hal-traits = { path = "../pico-hal-traits" }
 
 [lints]

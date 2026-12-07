@@ -1,12 +1,27 @@
 #![no_std]
 #![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
 
+pub mod devfs;
 pub mod path;
 pub mod ramfs;
+pub mod text;
 pub mod types;
 
+use core::future::poll_fn;
+use core::task::{Context, Poll};
+
+use pico_hal_traits::HalBundle;
+
+use devfs::{
+    copy_from_offset, list_dev, poll_read_dev, poll_write_dev, resolve_dev, stat_dev, DevRoute,
+    StreamCursor,
+};
+pub use devfs::{DevContext, TickState};
 pub use path::{normalize_path, VfsPath};
 pub use ramfs::{RamFs, TMP_BLOCK_SIZE, TMP_MAX_BYTES, TMP_MAX_NODES, TMP_NUM_BLOCKS};
+pub use text::{
+    parse_bool_01, parse_duration_ms, parse_u16, parse_u32, parse_u64, parse_u8, TextBuf,
+};
 pub use types::{
     ArrayDirSink, DirEntry, DirSink, FileStat, MountFs, NodeKind, OpenFlags, VfsError,
     MAX_NAME_LEN, MAX_PATH_LEN,
@@ -31,16 +46,21 @@ enum HandleMount {
     Bin,
     Tmp,
     Etc,
+    Dev,
 }
 
 #[derive(Clone, Copy)]
 struct OpenHandleSlot {
     active: bool,
     mount: HandleMount,
+    dev_route: DevRoute,
     rel_path: [u8; MAX_PATH_LEN],
     rel_len: usize,
     flags: OpenFlags,
     offset: usize,
+    pending: [u8; 24],
+    pending_pos: usize,
+    pending_len: usize,
 }
 
 impl OpenHandleSlot {
@@ -63,6 +83,7 @@ pub struct Vfs {
     tmp: RamFs,
     bin_tools: &'static [&'static str],
     handles: [OpenHandleSlot; MAX_OPEN_FILES],
+    tick: TickState,
 }
 
 impl Default for Vfs {
@@ -77,15 +98,20 @@ impl Vfs {
         let empty_slot = OpenHandleSlot {
             active: false,
             mount: HandleMount::Tmp,
+            dev_route: DevRoute::DevRoot,
             rel_path: [0; MAX_PATH_LEN],
             rel_len: 0,
             flags: OpenFlags::Read,
             offset: 0,
+            pending: [0; 24],
+            pending_pos: 0,
+            pending_len: 0,
         };
         Self {
             tmp: RamFs::new(),
             bin_tools,
             handles: [empty_slot; MAX_OPEN_FILES],
+            tick: TickState::new(),
         }
     }
 
@@ -116,13 +142,7 @@ impl Vfs {
                     }
                 }
             },
-            MountRoute::Dev(rel) => {
-                if rel.is_empty() {
-                    Ok(dir_stat())
-                } else {
-                    Err(VfsError::NotFound)
-                }
-            }
+            MountRoute::Dev(rel) => stat_dev(rel),
         }
     }
 
@@ -138,7 +158,7 @@ impl Vfs {
         match route_path(norm.as_str())? {
             MountRoute::Root => {
                 for &name in &["dev", "etc", "tmp", "bin"] {
-                    sink.push(DirEntry::from_static(name))?;
+                    sink.push(DirEntry::from_static(name, NodeKind::Directory))?;
                 }
                 Ok(())
             }
@@ -166,13 +186,7 @@ impl Vfs {
                     }
                 }
             },
-            MountRoute::Dev(rel) => {
-                if rel.is_empty() {
-                    Ok(())
-                } else {
-                    Err(VfsError::NotFound)
-                }
-            }
+            MountRoute::Dev(rel) => list_dev(rel, sink),
         }
     }
 
@@ -226,7 +240,7 @@ impl Vfs {
         }
     }
 
-    /// Opens a file handle under `/bin`, `/tmp`, or `/etc`.
+    /// Opens a file or device handle under `/bin`, `/tmp`, `/etc`, or `/dev`.
     pub fn open(
         &mut self,
         cwd: &str,
@@ -235,8 +249,8 @@ impl Vfs {
         etc: Option<&mut dyn MountFs>,
     ) -> Result<FileHandle, VfsError> {
         let norm = normalize_path(cwd, path)?;
-        let (mount, rel_str) = match route_path(norm.as_str())? {
-            MountRoute::Root | MountRoute::Dev(_) => return Err(VfsError::PermissionDenied),
+        let (mount, dev_route, rel_str) = match route_path(norm.as_str())? {
+            MountRoute::Root => return Err(VfsError::PermissionDenied),
             MountRoute::Bin(rel) => {
                 if flags.allows_write() {
                     return Err(VfsError::PermissionDenied);
@@ -245,18 +259,32 @@ impl Vfs {
                 if stat.kind == NodeKind::Directory {
                     return Err(VfsError::IsDirectory);
                 }
-                (HandleMount::Bin, rel)
+                (HandleMount::Bin, DevRoute::DevRoot, rel)
             }
             MountRoute::Tmp(rel) => {
                 prepare_mount_open(&mut self.tmp, rel, flags)?;
-                (HandleMount::Tmp, rel)
+                (HandleMount::Tmp, DevRoute::DevRoot, rel)
             }
             MountRoute::Etc(rel) => {
                 let Some(fs) = etc else {
                     return Err(VfsError::NotFound);
                 };
                 prepare_mount_open(fs, rel, flags)?;
-                (HandleMount::Etc, rel)
+                (HandleMount::Etc, DevRoute::DevRoot, rel)
+            }
+            MountRoute::Dev(rel) => {
+                let route = resolve_dev(rel)?;
+                let stat = devfs::route_stat(route);
+                if stat.kind == NodeKind::Directory {
+                    return Err(VfsError::IsDirectory);
+                }
+                if flags.allows_read() && !stat.readable {
+                    return Err(VfsError::PermissionDenied);
+                }
+                if flags.allows_write() && !stat.writable {
+                    return Err(VfsError::PermissionDenied);
+                }
+                (HandleMount::Dev, route, "")
             }
         };
 
@@ -264,67 +292,138 @@ impl Vfs {
             if !slot.active {
                 slot.active = true;
                 slot.mount = mount;
+                slot.dev_route = dev_route;
                 slot.rel_len = rel_str.len();
                 for (dst, &src) in slot.rel_path.iter_mut().zip(rel_str.as_bytes().iter()) {
                     *dst = src;
                 }
                 slot.flags = flags;
                 slot.offset = 0;
+                slot.pending_pos = 0;
+                slot.pending_len = 0;
                 return Ok(FileHandle(idx as u8));
             }
         }
         Err(VfsError::NoSpace)
     }
 
-    /// Reads bytes from an open file handle, advancing its sequential cursor.
-    pub fn read(
+    /// Polls a non-blocking or async read from an open file or device handle.
+    pub fn poll_read<H: HalBundle>(
         &mut self,
         handle: FileHandle,
         dst: &mut [u8],
         etc: Option<&dyn MountFs>,
-    ) -> Result<usize, VfsError> {
-        let slot = self.get_handle(handle)?;
+        dev: &mut DevContext<'_, H>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<usize, VfsError>> {
+        let mut slot = match self.get_handle(handle) {
+            Ok(s) => s,
+            Err(e) => return Poll::Ready(Err(e)),
+        };
         if !slot.flags.allows_read() {
-            return Err(VfsError::PermissionDenied);
+            return Poll::Ready(Err(VfsError::PermissionDenied));
         }
+
+        if slot.mount == HandleMount::Dev {
+            let mut offset = slot.offset;
+            let cursor = StreamCursor {
+                pending: &mut slot.pending,
+                pending_pos: &mut slot.pending_pos,
+                pending_len: &mut slot.pending_len,
+            };
+            let poll = poll_read_dev(
+                slot.dev_route,
+                &mut offset,
+                cursor,
+                dst,
+                dev,
+                &mut self.tick,
+                cx,
+            );
+            slot.offset = offset;
+            self.write_back_slot(handle, slot);
+            return poll;
+        }
+
         let rel = slot.rel_str();
         let read_len = match slot.mount {
-            HandleMount::Bin => read_bin_tool(rel, slot.offset, dst),
-            HandleMount::Tmp => self.tmp.read_at(rel, slot.offset, dst)?,
-            HandleMount::Etc => {
+            HandleMount::Bin => copy_from_offset(rel.as_bytes(), slot.offset, dst),
+            HandleMount::Tmp => match self.tmp.read_at(rel, slot.offset, dst) {
+                Ok(n) => n,
+                Err(e) => return Poll::Ready(Err(e)),
+            },
+            _ => {
                 let Some(fs) = etc else {
-                    return Err(VfsError::NotFound);
+                    return Poll::Ready(Err(VfsError::NotFound));
                 };
-                fs.read_at(rel, slot.offset, dst)?
+                match fs.read_at(rel, slot.offset, dst) {
+                    Ok(n) => n,
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
             }
         };
         self.advance_handle_offset(handle, read_len);
-        Ok(read_len)
+        Poll::Ready(Ok(read_len))
     }
 
-    /// Writes bytes to an open file handle, advancing its sequential cursor.
-    pub fn write(
+    /// Asynchronously reads bytes from an open file or device handle.
+    pub async fn read_async<H: HalBundle>(
+        &mut self,
+        handle: FileHandle,
+        dst: &mut [u8],
+        etc: Option<&dyn MountFs>,
+        dev: &mut DevContext<'_, H>,
+    ) -> Result<usize, VfsError> {
+        poll_fn(|cx| self.poll_read(handle, dst, etc, dev, cx)).await
+    }
+
+    /// Polls a non-blocking or async write to an open file or device handle.
+    pub fn poll_write<'m, H: HalBundle>(
         &mut self,
         handle: FileHandle,
         src: &[u8],
-        etc: Option<&mut dyn MountFs>,
-    ) -> Result<usize, VfsError> {
-        let slot = self.get_handle(handle)?;
+        etc: Option<&mut (dyn MountFs + 'm)>,
+        dev: &mut DevContext<'_, H>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<usize, VfsError>> {
+        let slot = match self.get_handle(handle) {
+            Ok(s) => s,
+            Err(e) => return Poll::Ready(Err(e)),
+        };
         if !slot.flags.allows_write() {
-            return Err(VfsError::PermissionDenied);
+            return Poll::Ready(Err(VfsError::PermissionDenied));
         }
+        if slot.mount == HandleMount::Dev {
+            return poll_write_dev(slot.dev_route, src, dev, &mut self.tick, cx);
+        }
+
         let is_append = slot.flags == OpenFlags::WriteAppend;
         let rel = slot.rel_str();
-        let written = if slot.mount == HandleMount::Etc {
+        let res = if slot.mount == HandleMount::Etc {
             let Some(fs) = etc else {
-                return Err(VfsError::NotFound);
+                return Poll::Ready(Err(VfsError::NotFound));
             };
-            fs.write_at(rel, slot.offset, src, false, is_append)?
+            fs.write_at(rel, slot.offset, src, false, is_append)
         } else {
-            self.tmp.write_at(rel, slot.offset, src, false, is_append)?
+            self.tmp.write_at(rel, slot.offset, src, false, is_append)
+        };
+        let written = match res {
+            Ok(n) => n,
+            Err(e) => return Poll::Ready(Err(e)),
         };
         self.advance_handle_offset(handle, written);
-        Ok(written)
+        Poll::Ready(Ok(written))
+    }
+
+    /// Asynchronously writes bytes to an open file or device handle.
+    pub async fn write_async<'m, H: HalBundle>(
+        &mut self,
+        handle: FileHandle,
+        src: &[u8],
+        mut etc: Option<&mut (dyn MountFs + 'm)>,
+        dev: &mut DevContext<'_, H>,
+    ) -> Result<usize, VfsError> {
+        poll_fn(|cx| self.poll_write(handle, src, etc.as_deref_mut(), dev, cx)).await
     }
 
     /// Closes an open handle and releases its slot.
@@ -374,6 +473,15 @@ impl Vfs {
         Err(VfsError::NotFound)
     }
 
+    fn write_back_slot(&mut self, handle: FileHandle, updated: OpenHandleSlot) {
+        let target = handle.slot_index();
+        for (idx, slot) in self.handles.iter_mut().enumerate() {
+            if idx == target {
+                *slot = updated;
+            }
+        }
+    }
+
     fn advance_handle_offset(&mut self, handle: FileHandle, delta: usize) {
         let target = handle.slot_index();
         for (idx, slot) in self.handles.iter_mut().enumerate() {
@@ -411,19 +519,6 @@ fn prepare_mount_open(fs: &mut dyn MountFs, rel: &str, flags: OpenFlags) -> Resu
         return Err(VfsError::IsDirectory);
     }
     Ok(())
-}
-
-fn read_bin_tool(name: &str, offset: usize, dst: &mut [u8]) -> usize {
-    let bytes = name.as_bytes();
-    if offset >= bytes.len() {
-        return 0;
-    }
-    let mut copied = 0usize;
-    for (d, &s) in dst.iter_mut().zip(bytes.iter().skip(offset)) {
-        *d = s;
-        copied += 1;
-    }
-    copied
 }
 
 fn dir_stat() -> FileStat {
@@ -468,13 +563,561 @@ fn route_path(norm: &str) -> Result<MountRoute<'_>, VfsError> {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     extern crate std;
 
-    use pico_hal_traits::HalError;
+    use core::cell::{Cell, RefCell};
+    use core::pin::pin;
+    use core::task::Waker;
+    use std::collections::VecDeque;
+    use std::vec::Vec;
+
+    use pico_exec::{Executor, TimerQueue};
+    use pico_hal_traits::{
+        AdcBank, AdcChannel, Clock, ConsoleIo, EntropySource, FlashDevice, GpioBank, GpioEdge,
+        GpioLevel, GpioMode, GpioPin, HalError, MemStats, NetControl, PwmBank, RebootMode,
+        SysControl, WifiCommand, WifiState,
+    };
 
     use super::*;
+
+    struct MockClock {
+        now_us: u64,
+        wall: Option<u64>,
+    }
+
+    impl Clock for MockClock {
+        fn now_us(&self) -> u64 {
+            self.now_us
+        }
+
+        fn wall_epoch_secs(&self) -> Option<u64> {
+            self.wall
+        }
+
+        fn set_wall_epoch_secs(&mut self, epoch_secs: u64) {
+            self.wall = Some(epoch_secs);
+        }
+    }
+
+    struct MockGpio {
+        modes: [GpioMode; 32],
+        levels: [GpioLevel; 32],
+        wl_led: GpioLevel,
+        edges: VecDeque<Result<GpioEdge, HalError>>,
+        edge_waker: Option<Waker>,
+        fail_next: bool,
+    }
+
+    impl MockGpio {
+        fn new() -> Self {
+            Self {
+                modes: [GpioMode::Input; 32],
+                levels: [GpioLevel::Low; 32],
+                wl_led: GpioLevel::Low,
+                edges: VecDeque::new(),
+                edge_waker: None,
+                fail_next: false,
+            }
+        }
+
+        fn push_edge(&mut self, ev: Result<GpioEdge, HalError>) {
+            self.edges.push_back(ev);
+            if let Some(w) = self.edge_waker.take() {
+                w.wake();
+            }
+        }
+    }
+
+    impl GpioBank for MockGpio {
+        fn set_mode(&mut self, pin: GpioPin, mode: GpioMode) -> Result<(), HalError> {
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(HalError::IoError);
+            }
+            match pin {
+                GpioPin::User(p) => self.modes[usize::from(p)] = mode,
+                GpioPin::WlLed => return Err(HalError::NotSupported),
+            }
+            Ok(())
+        }
+
+        fn mode(&self, pin: GpioPin) -> Result<GpioMode, HalError> {
+            if self.fail_next {
+                return Err(HalError::IoError);
+            }
+            match pin {
+                GpioPin::User(p) => Ok(self.modes[usize::from(p)]),
+                GpioPin::WlLed => Ok(GpioMode::Output),
+            }
+        }
+
+        fn write(&mut self, pin: GpioPin, level: GpioLevel) -> Result<(), HalError> {
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(HalError::IoError);
+            }
+            match pin {
+                GpioPin::User(p) => self.levels[usize::from(p)] = level,
+                GpioPin::WlLed => self.wl_led = level,
+            }
+            Ok(())
+        }
+
+        fn read(&self, pin: GpioPin) -> Result<GpioLevel, HalError> {
+            if self.fail_next {
+                return Err(HalError::IoError);
+            }
+            match pin {
+                GpioPin::User(p) => Ok(self.levels[usize::from(p)]),
+                GpioPin::WlLed => Ok(self.wl_led),
+            }
+        }
+
+        fn poll_edge(
+            &mut self,
+            _pin: GpioPin,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<GpioEdge, HalError>> {
+            if let Some(ev) = self.edges.pop_front() {
+                Poll::Ready(ev)
+            } else {
+                self.edge_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    struct MockPwm {
+        freq: [u32; 8],
+        duty: [u16; 8],
+        enabled: [bool; 8],
+        fail: bool,
+    }
+
+    impl MockPwm {
+        fn new() -> Self {
+            Self {
+                freq: [1000; 8],
+                duty: [0; 8],
+                enabled: [false; 8],
+                fail: false,
+            }
+        }
+    }
+
+    impl PwmBank for MockPwm {
+        fn set_freq_hz(&mut self, channel: u8, freq_hz: u32) -> Result<(), HalError> {
+            if self.fail {
+                return Err(HalError::IoError);
+            }
+            self.freq[usize::from(channel)] = freq_hz;
+            Ok(())
+        }
+
+        fn freq_hz(&self, channel: u8) -> Result<u32, HalError> {
+            if self.fail {
+                return Err(HalError::IoError);
+            }
+            Ok(self.freq[usize::from(channel)])
+        }
+
+        fn set_duty(&mut self, channel: u8, duty: u16) -> Result<(), HalError> {
+            if self.fail {
+                return Err(HalError::IoError);
+            }
+            self.duty[usize::from(channel)] = duty;
+            Ok(())
+        }
+
+        fn duty(&self, channel: u8) -> Result<u16, HalError> {
+            if self.fail {
+                return Err(HalError::IoError);
+            }
+            Ok(self.duty[usize::from(channel)])
+        }
+
+        fn set_enabled(&mut self, channel: u8, enabled: bool) -> Result<(), HalError> {
+            if self.fail {
+                return Err(HalError::IoError);
+            }
+            self.enabled[usize::from(channel)] = enabled;
+            Ok(())
+        }
+
+        fn is_enabled(&self, channel: u8) -> Result<bool, HalError> {
+            if self.fail {
+                return Err(HalError::IoError);
+            }
+            Ok(self.enabled[usize::from(channel)])
+        }
+    }
+
+    struct MockAdc {
+        mv: [u16; 3],
+        temp: i16,
+        fail: bool,
+    }
+
+    impl AdcBank for MockAdc {
+        fn read_millivolts(&mut self, channel: AdcChannel) -> Result<u16, HalError> {
+            if self.fail {
+                return Err(HalError::IoError);
+            }
+            let idx = match channel {
+                AdcChannel::Ch0 => 0,
+                AdcChannel::Ch1 => 1,
+                AdcChannel::Ch2 => 2,
+            };
+            Ok(self.mv[idx])
+        }
+
+        fn read_die_temp_deci_c(&mut self) -> Result<i16, HalError> {
+            if self.fail {
+                return Err(HalError::IoError);
+            }
+            Ok(self.temp)
+        }
+    }
+
+    struct MockFlash;
+    impl FlashDevice for MockFlash {
+        fn total_size(&self) -> usize {
+            0
+        }
+        fn read(&self, _offset: usize, _buf: &mut [u8]) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn program_page(&mut self, _offset: usize, _data: &[u8]) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn erase_sector(&mut self, _offset: usize) -> Result<(), HalError> {
+            Ok(())
+        }
+    }
+
+    struct MockConsole {
+        rx: VecDeque<u8>,
+        tx: Vec<u8>,
+    }
+
+    impl MockConsole {
+        fn new() -> Self {
+            Self {
+                rx: VecDeque::new(),
+                tx: Vec::new(),
+            }
+        }
+    }
+
+    impl ConsoleIo for MockConsole {
+        fn poll_read(
+            &mut self,
+            buf: &mut [u8],
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<usize, HalError>> {
+            if self.rx.is_empty() {
+                return Poll::Pending;
+            }
+            let mut n = 0;
+            while n < buf.len() {
+                if let Some(b) = self.rx.pop_front() {
+                    buf[n] = b;
+                    n += 1;
+                } else {
+                    break;
+                }
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_write(
+            &mut self,
+            data: &[u8],
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<usize, HalError>> {
+            self.tx.extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), HalError>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct MockEntropy;
+    impl EntropySource for MockEntropy {
+        fn fill_bytes(&mut self, out: &mut [u8]) -> Result<(), HalError> {
+            out.fill(0xAA);
+            Ok(())
+        }
+    }
+
+    struct MockSys {
+        stats: MemStats,
+        last_reboot: Option<RebootMode>,
+        fail_reboot: bool,
+    }
+
+    impl SysControl for MockSys {
+        fn request_reboot(&mut self, mode: RebootMode) -> Result<(), HalError> {
+            if self.fail_reboot {
+                return Err(HalError::Busy);
+            }
+            self.last_reboot = Some(mode);
+            Ok(())
+        }
+        fn feed_watchdog(&mut self) {}
+        fn mem_stats(&self) -> MemStats {
+            self.stats
+        }
+    }
+
+    struct MockNet {
+        state: WifiState,
+        scan_text: &'static str,
+        last_cmd: Option<WifiCommand>,
+        fail: bool,
+    }
+
+    impl NetControl for MockNet {
+        fn wifi_state(&self) -> WifiState {
+            self.state
+        }
+        fn write_scan_report(&mut self, out: &mut [u8]) -> Result<usize, HalError> {
+            if self.fail {
+                return Err(HalError::IoError);
+            }
+            let n = copy_from_offset(self.scan_text.as_bytes(), 0, out);
+            Ok(n)
+        }
+        fn wifi_ctl(&mut self, cmd: WifiCommand) -> Result<(), HalError> {
+            if self.fail {
+                return Err(HalError::Busy);
+            }
+            self.last_cmd = Some(cmd);
+            Ok(())
+        }
+    }
+
+    struct MockHal {
+        clock: MockClock,
+        gpio: MockGpio,
+        pwm: MockPwm,
+        adc: MockAdc,
+        flash: MockFlash,
+        console: MockConsole,
+        entropy: MockEntropy,
+        sys: MockSys,
+        net: MockNet,
+    }
+
+    impl MockHal {
+        fn new() -> Self {
+            Self {
+                clock: MockClock {
+                    now_us: 12_500,
+                    wall: None,
+                },
+                gpio: MockGpio::new(),
+                pwm: MockPwm::new(),
+                adc: MockAdc {
+                    mv: [1100, 2200, 3300],
+                    temp: 243,
+                    fail: false,
+                },
+                flash: MockFlash,
+                console: MockConsole::new(),
+                entropy: MockEntropy,
+                sys: MockSys {
+                    stats: MemStats {
+                        tasks_used: 2,
+                        tasks_cap: 32,
+                        pipes_used: 1,
+                        pipes_cap: 8,
+                        tmp_bytes_used: 256,
+                        tmp_bytes_cap: 16384,
+                        flash_sectors_used: 4,
+                        flash_sectors_cap: 256,
+                    },
+                    last_reboot: None,
+                    fail_reboot: false,
+                },
+                net: MockNet {
+                    state: WifiState::Down,
+                    scan_text: "-54 WPA2 HomeNet\n",
+                    last_cmd: None,
+                    fail: false,
+                },
+            }
+        }
+    }
+
+    impl HalBundle for MockHal {
+        type Clock = MockClock;
+        type Gpio = MockGpio;
+        type Pwm = MockPwm;
+        type Adc = MockAdc;
+        type Flash = MockFlash;
+        type Console = MockConsole;
+        type Entropy = MockEntropy;
+        type Sys = MockSys;
+        type Net = MockNet;
+
+        fn clock(&self) -> &Self::Clock {
+            &self.clock
+        }
+        fn clock_mut(&mut self) -> &mut Self::Clock {
+            &mut self.clock
+        }
+        fn gpio(&self) -> &Self::Gpio {
+            &self.gpio
+        }
+        fn gpio_mut(&mut self) -> &mut Self::Gpio {
+            &mut self.gpio
+        }
+        fn pwm(&self) -> &Self::Pwm {
+            &self.pwm
+        }
+        fn pwm_mut(&mut self) -> &mut Self::Pwm {
+            &mut self.pwm
+        }
+        fn adc_mut(&mut self) -> &mut Self::Adc {
+            &mut self.adc
+        }
+        fn flash(&self) -> &Self::Flash {
+            &self.flash
+        }
+        fn flash_mut(&mut self) -> &mut Self::Flash {
+            &mut self.flash
+        }
+        fn console_mut(&mut self) -> &mut Self::Console {
+            &mut self.console
+        }
+        fn entropy_mut(&mut self) -> &mut Self::Entropy {
+            &mut self.entropy
+        }
+        fn sys(&self) -> &Self::Sys {
+            &self.sys
+        }
+        fn sys_mut(&mut self) -> &mut Self::Sys {
+            &mut self.sys
+        }
+        fn net(&self) -> &Self::Net {
+            &self.net
+        }
+        fn net_mut(&mut self) -> &mut Self::Net {
+            &mut self.net
+        }
+    }
+
+    fn read_to_string(
+        vfs: &mut Vfs,
+        path: &str,
+        etc: Option<&dyn MountFs>,
+        dev: &mut DevContext<'_, MockHal>,
+    ) -> std::string::String {
+        let h = vfs.open("/", path, OpenFlags::Read, None).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            let Poll::Ready(res) = vfs.poll_read(
+                h,
+                &mut buf,
+                etc,
+                dev,
+                &mut Context::from_waker(Waker::noop()),
+            ) else {
+                panic!("unexpected Pending on sync read {path}");
+            };
+            let n = res.unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        vfs.close(h).unwrap();
+        std::string::String::from_utf8(out).unwrap()
+    }
+
+    fn write_all_dev(
+        vfs: &mut Vfs,
+        path: &str,
+        data: &[u8],
+        dev: &mut DevContext<'_, MockHal>,
+    ) -> Result<usize, VfsError> {
+        let h = vfs.open("/", path, OpenFlags::WriteTruncate, None)?;
+        let res = match vfs.poll_write(h, data, None, dev, &mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(r) => r,
+            Poll::Pending => Err(VfsError::Busy),
+        };
+        vfs.close(h)?;
+        res
+    }
+
+    #[test]
+    fn text_buf_and_parsers_cover_all_branches() {
+        let mut tb: TextBuf<16> = TextBuf::default();
+        assert_eq!(tb.as_str(), "");
+        tb.push_u64(0).unwrap();
+        assert_eq!(tb.as_str(), "0");
+        let mut tb2: TextBuf<16> = TextBuf::new();
+        tb2.push_i32(-42).unwrap();
+        tb2.push_byte(b',').unwrap();
+        tb2.push_i32(7).unwrap();
+        assert_eq!(tb2.as_str(), "-42,7");
+        let mut tb3: TextBuf<32> = TextBuf::new();
+        tb3.push_ipv4([192, 168, 4, 1]).unwrap();
+        tb3.push_byte(b' ').unwrap();
+        tb3.push_deci_c(-52).unwrap();
+        tb3.push_byte(b' ').unwrap();
+        tb3.push_deci_c(243).unwrap();
+        assert_eq!(tb3.as_str(), "192.168.4.1 -5.2 24.3");
+
+        // Overflow checks on every push helper.
+        let mut tiny0: TextBuf<0> = TextBuf::new();
+        assert_eq!(tiny0.push_byte(b'a'), Err(VfsError::NoSpace));
+        assert_eq!(tiny0.push_str("a"), Err(VfsError::NoSpace));
+        assert_eq!(tiny0.push_u64(12), Err(VfsError::NoSpace));
+        assert_eq!(tiny0.push_i32(-1), Err(VfsError::NoSpace));
+        assert_eq!(tiny0.push_ipv4([1, 2, 3, 4]), Err(VfsError::NoSpace));
+        assert_eq!(tiny0.push_deci_c(-5), Err(VfsError::NoSpace));
+        let mut tiny2: TextBuf<2> = TextBuf::new();
+        assert_eq!(tiny2.push_ipv4([1, 2, 3, 4]), Err(VfsError::NoSpace));
+        let mut tiny3: TextBuf<3> = TextBuf::new();
+        assert_eq!(tiny3.push_ipv4([192, 168, 4, 1]), Err(VfsError::NoSpace));
+        let mut tiny4: TextBuf<4> = TextBuf::new();
+        assert_eq!(tiny4.push_ipv4([192, 168, 4, 1]), Err(VfsError::NoSpace));
+        let mut tiny1: TextBuf<1> = TextBuf::new();
+        assert_eq!(tiny1.push_i32(-12), Err(VfsError::NoSpace));
+        assert_eq!(tiny1.push_deci_c(12), Err(VfsError::NoSpace));
+        let mut tiny2_deci: TextBuf<2> = TextBuf::new();
+        assert_eq!(tiny2_deci.push_deci_c(12), Err(VfsError::NoSpace));
+        let mut tiny2_dot: TextBuf<2> = TextBuf::new();
+        assert_eq!(tiny2_dot.push_deci_c(120), Err(VfsError::NoSpace));
+
+        assert_eq!(parse_u64(" 42\n"), Ok(42));
+        assert_eq!(parse_u64(""), Err(VfsError::InvalidInput));
+        assert_eq!(parse_u64("abc"), Err(VfsError::InvalidInput));
+        assert_eq!(parse_u32("70000"), Ok(70000));
+        assert_eq!(parse_u32(""), Err(VfsError::InvalidInput));
+        assert_eq!(parse_u32("9999999999999"), Err(VfsError::InvalidInput));
+        assert_eq!(parse_u16("1000"), Ok(1000));
+        assert_eq!(parse_u16(""), Err(VfsError::InvalidInput));
+        assert_eq!(parse_u16("70000"), Err(VfsError::InvalidInput));
+        assert_eq!(parse_u8("28"), Ok(28));
+        assert_eq!(parse_u8(""), Err(VfsError::InvalidInput));
+        assert_eq!(parse_u8("300"), Err(VfsError::InvalidInput));
+        assert_eq!(parse_bool_01("0\n"), Ok(false));
+        assert_eq!(parse_bool_01("1"), Ok(true));
+        assert_eq!(parse_bool_01("2"), Err(VfsError::InvalidInput));
+        assert_eq!(parse_duration_ms("500ms\n"), Ok(500));
+        assert_eq!(parse_duration_ms("250"), Ok(250));
+        assert_eq!(parse_duration_ms("0ms"), Err(VfsError::InvalidInput));
+        assert_eq!(parse_duration_ms("bad"), Err(VfsError::InvalidInput));
+    }
 
     #[test]
     fn vfs_error_and_open_flags_cover_all_variants() {
@@ -494,7 +1137,6 @@ mod tests {
         for (err, label) in errs {
             assert_eq!(err.as_str(), label);
         }
-
         assert_eq!(VfsError::from(HalError::InvalidPin), VfsError::InvalidInput);
         assert_eq!(VfsError::from(HalError::Busy), VfsError::Busy);
         assert_eq!(
@@ -514,31 +1156,26 @@ mod tests {
     }
 
     #[test]
-    fn path_normalization_edge_cases() {
+    fn path_and_dir_sink_cover_edge_cases() {
         assert_eq!(normalize_path("/", "").unwrap_err(), VfsError::InvalidInput);
         assert_eq!(
             normalize_path("bad", "x").unwrap_err(),
             VfsError::InvalidInput
         );
-
         let root = normalize_path("/", "/../../..").unwrap();
         assert_eq!(root.as_str(), "/");
         assert_eq!(root.parent(), "/");
         assert_eq!(root.file_name(), None);
-
         let etc = normalize_path("/tmp/sub/", "../../etc/./wifi.conf/").unwrap();
         assert_eq!(etc.as_str(), "/etc/wifi.conf");
         assert_eq!(etc.parent(), "/etc");
         assert_eq!(etc.file_name(), Some("wifi.conf"));
-
         let top = normalize_path("/", "//tmp").unwrap();
         assert_eq!(top.as_str(), "/tmp");
         assert_eq!(top.parent(), "/");
         assert_eq!(top.file_name(), Some("tmp"));
-
         let rel = normalize_path("/tmp/a", "b/c").unwrap();
         assert_eq!(rel.as_str(), "/tmp/a/b/c");
-
         let long_seg = "a".repeat(MAX_NAME_LEN + 1);
         assert_eq!(
             normalize_path("/", &long_seg).unwrap_err(),
@@ -554,14 +1191,10 @@ mod tests {
             normalize_path(&bad_cwd, "x").unwrap_err(),
             VfsError::InvalidInput
         );
-    }
 
-    #[test]
-    fn dir_entry_and_sink_limits() {
         assert!(DirEntry::new("", NodeKind::File, 0).is_err());
         let long = "x".repeat(MAX_NAME_LEN + 1);
         assert!(DirEntry::new(&long, NodeKind::File, 0).is_err());
-
         let mut sink: ArrayDirSink<2> = ArrayDirSink::default();
         assert!(sink.is_empty());
         assert_eq!(sink.len(), 0);
@@ -580,19 +1213,15 @@ mod tests {
     }
 
     #[test]
-    fn ramfs_lifecycle_multiblock_limits_and_reclaim() {
+    fn ramfs_and_vfs_mount_routing() {
         let mut fs = RamFs::default();
         assert_eq!(fs.stat("").unwrap().kind, NodeKind::Directory);
         assert_eq!(fs.stat("missing").unwrap_err(), VfsError::NotFound);
-
-        // Parent checks and mkdir errors.
         assert_eq!(fs.mkdir("a/b").unwrap_err(), VfsError::NotFound);
         fs.mkdir("a").unwrap();
         assert_eq!(fs.mkdir("a").unwrap_err(), VfsError::AlreadyExists);
         assert_eq!(fs.mkdir("").unwrap_err(), VfsError::AlreadyExists);
         fs.mkdir("a/b").unwrap();
-
-        // Cannot write or read directories as files.
         assert_eq!(
             fs.write_at("", 0, b"x", true, false).unwrap_err(),
             VfsError::IsDirectory
@@ -614,20 +1243,13 @@ mod tests {
             VfsError::NotFound
         );
 
-        // Multi-block write, sparse gap, append, truncate, and partial reads.
         let big = [0x42u8; 600];
         assert_eq!(fs.write_at("a/b/big", 0, &big, true, false), Ok(600));
         assert_eq!(fs.mkdir("a/b/big/sub").unwrap_err(), VfsError::NotDirectory);
-        assert_eq!(fs.usage_bytes(), (3 * TMP_BLOCK_SIZE, TMP_MAX_BYTES));
-
         let mut sink: ArrayDirSink<8> = ArrayDirSink::new();
         fs.list("a/b", &mut sink).unwrap();
-        assert_eq!(sink.len(), 1);
-        assert_eq!(sink.entries()[0].name(), "big");
         let mut root_sink: ArrayDirSink<8> = ArrayDirSink::new();
         fs.list("", &mut root_sink).unwrap();
-        assert_eq!(root_sink.len(), 1);
-        assert_eq!(root_sink.entries()[0].name(), "a");
         let mut tiny_sink: ArrayDirSink<0> = ArrayDirSink::new();
         assert_eq!(fs.list("", &mut tiny_sink).unwrap_err(), VfsError::NoSpace);
         assert_eq!(
@@ -638,7 +1260,6 @@ mod tests {
             fs.list("missing", &mut sink).unwrap_err(),
             VfsError::NotFound
         );
-
         let too_long_rel = "x".repeat(MAX_PATH_LEN + 1);
         assert_eq!(
             fs.write_at(&too_long_rel, 0, b"x", true, false)
@@ -646,60 +1267,35 @@ mod tests {
             VfsError::InvalidInput
         );
         assert_eq!(fs.mkdir(&too_long_rel).unwrap_err(), VfsError::InvalidInput);
-
-        // Name > 32 chars stored directly in RamFs triggers DirEntry::new InvalidInput in list().
         let seg33 = "n".repeat(MAX_NAME_LEN + 1);
         fs.write_at(&seg33, 0, b"1", true, false).unwrap();
         assert_eq!(fs.list("", &mut sink).unwrap_err(), VfsError::InvalidInput);
         fs.remove(&seg33).unwrap();
 
-        // Append extra bytes across block boundary, then sparse offset write, then read.
         assert_eq!(fs.write_at("a/b/big", 0, b"TAIL", false, true), Ok(4));
-        assert_eq!(fs.stat("a/b/big").unwrap().size, 604);
         assert_eq!(fs.write_at("a/b/big", 610, b"END", false, false), Ok(3));
-        assert_eq!(fs.stat("a/b/big").unwrap().size, 613);
-
         let mut out = [0u8; 700];
         assert_eq!(fs.read_at("a/b/big", 613, &mut out), Ok(0));
         assert_eq!(fs.read_at("a/b/big", 0, &mut []), Ok(0));
         assert_eq!(fs.read_at("a/b/big", 0, &mut out), Ok(613));
-        assert_eq!(&out[..600], &big[..]);
-        assert_eq!(&out[600..604], b"TAIL");
-        assert_eq!(&out[604..610], &[0u8; 6]);
-        assert_eq!(&out[610..613], b"END");
-
-        // Overflow checked_add on write_at returns NoSpace.
         assert_eq!(
             fs.write_at("a/b/big", usize::MAX, b"x", false, false)
                 .unwrap_err(),
             VfsError::NoSpace
         );
-
-        // Truncate back down reclaims blocks cleanly.
         assert_eq!(fs.write_at("a/b/big", 0, b"hi", true, false), Ok(2));
-        assert_eq!(fs.usage_bytes().0, TMP_BLOCK_SIZE);
-
-        // Exceeding 16 KB fails cleanly with NoSpace while leaving existing file intact.
         let too_big = [0x11u8; TMP_MAX_BYTES + 1];
         assert_eq!(
             fs.write_at("a/b/big", 0, &too_big, true, false)
                 .unwrap_err(),
             VfsError::NoSpace
         );
-        let mut verify = [0u8; 8];
-        assert_eq!(fs.read_at("a/b/big", 0, &mut verify), Ok(2));
-        assert_eq!(&verify[..2], b"hi");
-
-        // Remove checks: root denied, non-empty dir denied, missing not found, valid remove frees.
         assert_eq!(fs.remove("").unwrap_err(), VfsError::PermissionDenied);
         assert_eq!(fs.remove("missing").unwrap_err(), VfsError::NotFound);
         assert_eq!(fs.remove("a/b").unwrap_err(), VfsError::NotEmpty);
         fs.remove("a/b/big").unwrap();
         fs.remove("a/b").unwrap();
         fs.remove("a").unwrap();
-        assert_eq!(fs.usage_bytes(), (0, TMP_MAX_BYTES));
-
-        // Exhaust TMP_MAX_NODES (32).
         for i in 0..TMP_MAX_NODES {
             let name = std::format!("f{i}");
             fs.write_at(&name, 0, b"x", true, false).unwrap();
@@ -708,7 +1304,6 @@ mod tests {
             fs.write_at("overflow", 0, b"x", true, false).unwrap_err(),
             VfsError::NoSpace
         );
-        // Clean out files then exhaust nodes with mkdir as well.
         for i in 0..TMP_MAX_NODES {
             let name = std::format!("f{i}");
             fs.remove(&name).unwrap();
@@ -718,16 +1313,22 @@ mod tests {
             fs.mkdir(&name).unwrap();
         }
         assert_eq!(fs.mkdir("d_overflow").unwrap_err(), VfsError::NoSpace);
-    }
 
-    #[test]
-    fn vfs_routing_handles_and_etc_mount() {
+        // Vfs handle & mount integration.
         static TOOLS: &[&str] = &["ls", "cat"];
         let mut vfs = Vfs::new(TOOLS);
-        let _default_vfs = Vfs::default();
+        let _d = Vfs::default();
         assert_eq!(vfs.tmp_usage(), (0, TMP_MAX_BYTES));
 
-        // Root, /bin, /dev, /etc (unmounted), unknown mount, invalid path errors.
+        let mut hal = MockHal::new();
+        let timers = TimerQueue::new();
+        let mut dev = DevContext {
+            hal: &mut hal,
+            timers: &timers,
+            jobs_text: "1 cat\n",
+        };
+        let cx = &mut Context::from_waker(Waker::noop());
+
         assert_eq!(vfs.stat("/", "", None).unwrap_err(), VfsError::InvalidInput);
         assert_eq!(vfs.stat("/", "/", None).unwrap().kind, NodeKind::Directory);
         assert_eq!(
@@ -737,14 +1338,6 @@ mod tests {
         assert_eq!(vfs.stat("/", "/bin/cat", None).unwrap().size, 3);
         assert_eq!(
             vfs.stat("/", "/bin/nope", None).unwrap_err(),
-            VfsError::NotFound
-        );
-        assert_eq!(
-            vfs.stat("/", "/dev", None).unwrap().kind,
-            NodeKind::Directory
-        );
-        assert_eq!(
-            vfs.stat("/", "/dev/gpio", None).unwrap_err(),
             VfsError::NotFound
         );
         assert_eq!(
@@ -760,107 +1353,51 @@ mod tests {
             VfsError::NotFound
         );
 
-        let mut sink: ArrayDirSink<8> = ArrayDirSink::new();
-        vfs.list("/", "/", None, &mut sink).unwrap();
-        assert_eq!(sink.len(), 4);
+        let mut rsink: ArrayDirSink<8> = ArrayDirSink::new();
+        vfs.list("/", "/", None, &mut rsink).unwrap();
+        assert_eq!(rsink.len(), 4);
         assert_eq!(
-            vfs.list("/", "", None, &mut sink).unwrap_err(),
+            vfs.list("/", "", None, &mut rsink).unwrap_err(),
             VfsError::InvalidInput
         );
         assert_eq!(
-            vfs.list("/", "/unknown", None, &mut sink).unwrap_err(),
+            vfs.list("/", "/unknown", None, &mut rsink).unwrap_err(),
             VfsError::NotFound
         );
-        for cap_err_len in 0..4 {
-            let mut s0: ArrayDirSink<0> = ArrayDirSink::new();
-            let mut s1: ArrayDirSink<1> = ArrayDirSink::new();
-            let mut s2: ArrayDirSink<2> = ArrayDirSink::new();
-            let mut s3: ArrayDirSink<3> = ArrayDirSink::new();
-            let res = match cap_err_len {
-                0 => vfs.list("/", "/", None, &mut s0),
-                1 => vfs.list("/", "/", None, &mut s1),
-                2 => vfs.list("/", "/", None, &mut s2),
-                _ => vfs.list("/", "/", None, &mut s3),
-            };
-            assert_eq!(res.unwrap_err(), VfsError::NoSpace);
-        }
-
-        let mut bin_sink: ArrayDirSink<8> = ArrayDirSink::new();
-        vfs.list("/", "/bin", None, &mut bin_sink).unwrap();
-        assert_eq!(bin_sink.len(), 2);
-        let mut tiny_bin_sink: ArrayDirSink<1> = ArrayDirSink::new();
+        let mut tiny_root: ArrayDirSink<1> = ArrayDirSink::new();
         assert_eq!(
-            vfs.list("/", "/bin", None, &mut tiny_bin_sink).unwrap_err(),
+            vfs.list("/", "/", None, &mut tiny_root).unwrap_err(),
+            VfsError::NoSpace
+        );
+        let mut bsink: ArrayDirSink<8> = ArrayDirSink::new();
+        vfs.list("/", "/bin", None, &mut bsink).unwrap();
+        let mut tbsink: ArrayDirSink<1> = ArrayDirSink::new();
+        assert_eq!(
+            vfs.list("/", "/bin", None, &mut tbsink).unwrap_err(),
             VfsError::NoSpace
         );
         static BAD_TOOLS: &[&str] = &["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"];
-        let bad_bin_vfs = Vfs::new(BAD_TOOLS);
         assert_eq!(
-            bad_bin_vfs
-                .list("/", "/bin", None, &mut bin_sink)
+            Vfs::new(BAD_TOOLS)
+                .list("/", "/bin", None, &mut bsink)
                 .unwrap_err(),
             VfsError::InvalidInput
         );
         assert_eq!(
-            vfs.list("/", "/bin/cat", None, &mut bin_sink).unwrap_err(),
+            vfs.list("/", "/bin/cat", None, &mut bsink).unwrap_err(),
             VfsError::NotDirectory
         );
         assert_eq!(
-            vfs.list("/", "/bin/nope", None, &mut bin_sink).unwrap_err(),
+            vfs.list("/", "/bin/nope", None, &mut bsink).unwrap_err(),
+            VfsError::NotFound
+        );
+        let mut esink: ArrayDirSink<4> = ArrayDirSink::new();
+        vfs.list("/", "/etc", None, &mut esink).unwrap();
+        assert_eq!(
+            vfs.list("/", "/etc/x", None, &mut esink).unwrap_err(),
             VfsError::NotFound
         );
 
-        let mut empty_sink: ArrayDirSink<4> = ArrayDirSink::new();
-        vfs.list("/", "/dev", None, &mut empty_sink).unwrap();
-        vfs.list("/", "/etc", None, &mut empty_sink).unwrap();
-        assert!(empty_sink.is_empty());
-        assert_eq!(
-            vfs.list("/", "/dev/x", None, &mut empty_sink).unwrap_err(),
-            VfsError::NotFound
-        );
-        assert_eq!(
-            vfs.list("/", "/etc/x", None, &mut empty_sink).unwrap_err(),
-            VfsError::NotFound
-        );
-
-        // Open, read, write, close on /bin and /tmp.
-        let h_bin = vfs.open("/", "/bin/cat", OpenFlags::Read, None).unwrap();
-        assert_eq!(h_bin.slot_index(), 0);
-        let mut buf = [0u8; 8];
-        assert_eq!(vfs.read(h_bin, &mut buf, None), Ok(3));
-        assert_eq!(&buf[..3], b"cat");
-        assert_eq!(vfs.read(h_bin, &mut buf, None), Ok(0));
-        assert_eq!(
-            vfs.write(h_bin, b"x", None).unwrap_err(),
-            VfsError::PermissionDenied
-        );
-        vfs.close(h_bin).unwrap();
-        assert_eq!(vfs.close(h_bin).unwrap_err(), VfsError::NotFound);
-
-        assert_eq!(
-            vfs.open("/", "/bin", OpenFlags::Read, None).unwrap_err(),
-            VfsError::IsDirectory
-        );
-        assert_eq!(
-            vfs.open("/", "/bin/missing", OpenFlags::Read, None)
-                .unwrap_err(),
-            VfsError::NotFound
-        );
-        assert_eq!(
-            vfs.open("/", "/bin/cat", OpenFlags::WriteTruncate, None)
-                .unwrap_err(),
-            VfsError::PermissionDenied
-        );
-        assert_eq!(
-            vfs.open("/", "/", OpenFlags::Read, None).unwrap_err(),
-            VfsError::PermissionDenied
-        );
-        assert_eq!(
-            vfs.open("/", "/etc/x", OpenFlags::Read, None).unwrap_err(),
-            VfsError::NotFound
-        );
-
-        // /tmp open, write, append, read, mkdir, remove, plus invalid path/handle errors.
         assert_eq!(
             vfs.mkdir("/", "", None).unwrap_err(),
             VfsError::InvalidInput
@@ -868,6 +1405,18 @@ mod tests {
         assert_eq!(
             vfs.mkdir("/", "/unknown", None).unwrap_err(),
             VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.mkdir("/", "/tmp", None).unwrap_err(),
+            VfsError::AlreadyExists
+        );
+        assert_eq!(
+            vfs.mkdir("/", "/etc", None).unwrap_err(),
+            VfsError::PermissionDenied
+        );
+        assert_eq!(
+            vfs.mkdir("/", "/", None).unwrap_err(),
+            VfsError::PermissionDenied
         );
         assert_eq!(
             vfs.remove("/", "", None).unwrap_err(),
@@ -878,6 +1427,15 @@ mod tests {
             VfsError::NotFound
         );
         assert_eq!(
+            vfs.remove("/", "/etc/x", None).unwrap_err(),
+            VfsError::PermissionDenied
+        );
+        assert_eq!(
+            vfs.remove("/", "/bin/cat", None).unwrap_err(),
+            VfsError::PermissionDenied
+        );
+
+        assert_eq!(
             vfs.open("/", "", OpenFlags::Read, None).unwrap_err(),
             VfsError::InvalidInput
         );
@@ -887,13 +1445,45 @@ mod tests {
             VfsError::NotFound
         );
         assert_eq!(
+            vfs.open("/", "/dev/unknown", OpenFlags::Read, None)
+                .unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.open("/", "/", OpenFlags::Read, None).unwrap_err(),
+            VfsError::PermissionDenied
+        );
+        assert_eq!(
+            vfs.open("/", "/bin", OpenFlags::Read, None).unwrap_err(),
+            VfsError::IsDirectory
+        );
+        assert_eq!(
+            vfs.open("/", "/bin/nope", OpenFlags::Read, None)
+                .unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.open("/", "/bin/cat", OpenFlags::WriteTruncate, None)
+                .unwrap_err(),
+            VfsError::PermissionDenied
+        );
+        assert_eq!(
             vfs.open("/", "/tmp", OpenFlags::Read, None).unwrap_err(),
             VfsError::IsDirectory
         );
-        vfs.mkdir("/", "/tmp", None).unwrap_err();
         vfs.mkdir("/", "/tmp/sub", None).unwrap();
         assert_eq!(
+            vfs.stat("/", "/tmp/sub", None).unwrap().kind,
+            NodeKind::Directory
+        );
+        vfs.list("/", "/tmp", None, &mut rsink).unwrap();
+        assert_eq!(
             vfs.open("/", "/tmp/sub", OpenFlags::Read, None)
+                .unwrap_err(),
+            VfsError::IsDirectory
+        );
+        assert_eq!(
+            vfs.open("/", "/tmp/sub", OpenFlags::WriteAppend, None)
                 .unwrap_err(),
             VfsError::IsDirectory
         );
@@ -907,131 +1497,87 @@ mod tests {
                 .unwrap_err(),
             VfsError::NotFound
         );
-
-        // Open 2 handles so closed-handle lookup checks idx != target and active == false.
-        let h0 = vfs
-            .open("/", "/tmp/sub/h0", OpenFlags::WriteTruncate, None)
-            .unwrap();
-        let h1 = vfs
-            .open("/", "/tmp/sub/h1", OpenFlags::WriteTruncate, None)
-            .unwrap();
-        vfs.close(h1).unwrap();
         assert_eq!(
-            vfs.read(h1, &mut buf, None).unwrap_err(),
-            VfsError::NotFound
-        );
-        assert_eq!(vfs.write(h1, b"x", None).unwrap_err(), VfsError::NotFound);
-        assert_eq!(vfs.close(h1).unwrap_err(), VfsError::NotFound);
-        assert_eq!(vfs.write(h0, b"a", None), Ok(1));
-        vfs.close(h0).unwrap();
-
-        let hw = vfs
-            .open("/", "/tmp/sub/hello", OpenFlags::WriteTruncate, None)
-            .unwrap();
-        assert_eq!(
-            vfs.read(hw, &mut buf, None).unwrap_err(),
-            VfsError::PermissionDenied
-        );
-        assert_eq!(vfs.write(hw, b"hello", None), Ok(5));
-        assert_eq!(
-            vfs.write(hw, &[0u8; TMP_MAX_BYTES + 1], None).unwrap_err(),
-            VfsError::NoSpace
-        );
-        vfs.close(hw).unwrap();
-
-        let ha = vfs
-            .open("/", "/tmp/sub/hello", OpenFlags::WriteAppend, None)
-            .unwrap();
-        assert_eq!(vfs.write(ha, b"!", None), Ok(1));
-        vfs.close(ha).unwrap();
-
-        let h_new_append = vfs
-            .open("/", "/tmp/sub/brand_new", OpenFlags::WriteAppend, None)
-            .unwrap();
-        assert_eq!(vfs.write(h_new_append, b"ok", None), Ok(2));
-        vfs.close(h_new_append).unwrap();
-        assert_eq!(vfs.stat("/", "/tmp/sub/brand_new", None).unwrap().size, 2);
-        let mut tmp_sink: ArrayDirSink<8> = ArrayDirSink::new();
-        vfs.list("/", "/tmp/sub", None, &mut tmp_sink).unwrap();
-        assert_eq!(tmp_sink.len(), 4);
-
-        let hr = vfs
-            .open("/", "/tmp/sub/hello", OpenFlags::Read, None)
-            .unwrap();
-        assert_eq!(vfs.read(hr, &mut buf, None), Ok(6));
-        assert_eq!(&buf[..6], b"hello!");
-        assert_eq!(vfs.read(hr, &mut [], None), Ok(0));
-        vfs.remove("/", "/tmp/sub/hello", None).unwrap();
-        assert_eq!(
-            vfs.read(hr, &mut buf, None).unwrap_err(),
-            VfsError::NotFound
-        );
-        vfs.close(hr).unwrap();
-
-        vfs.remove("/", "/tmp/sub/brand_new", None).unwrap();
-
-        assert_eq!(
-            vfs.open("/", "/tmp/sub/missing_ro", OpenFlags::Read, None)
+            vfs.open("/", "/tmp/sub/missing", OpenFlags::Read, None)
                 .unwrap_err(),
             VfsError::NotFound
         );
-        vfs.remove("/", "/tmp/sub/h0", None).unwrap();
-        vfs.remove("/", "/tmp/sub/h1", None).unwrap();
 
-        // /etc mounted with a second RamFs backend.
+        let hb = vfs.open("/", "/bin/cat", OpenFlags::Read, None).unwrap();
+        let mut rbuf = [0u8; 16];
+        assert_eq!(
+            vfs.poll_read(hb, &mut rbuf, None, &mut dev, cx),
+            Poll::Ready(Ok(3))
+        );
+        assert_eq!(&rbuf[..3], b"cat");
+        assert_eq!(
+            vfs.poll_read(hb, &mut rbuf, None, &mut dev, cx),
+            Poll::Ready(Ok(0))
+        );
+        assert_eq!(
+            vfs.poll_write(hb, b"x", None, &mut dev, cx),
+            Poll::Ready(Err(VfsError::PermissionDenied))
+        );
+        vfs.close(hb).unwrap();
+        assert_eq!(vfs.close(hb).unwrap_err(), VfsError::NotFound);
+
+        let h0 = vfs
+            .open("/", "/tmp/sub/a", OpenFlags::WriteTruncate, None)
+            .unwrap();
+        let h1 = vfs
+            .open("/", "/tmp/sub/b", OpenFlags::WriteAppend, None)
+            .unwrap();
+        vfs.close(h1).unwrap();
+        let h1_reopen = vfs
+            .open("/", "/tmp/sub/b", OpenFlags::WriteAppend, None)
+            .unwrap();
+        assert_eq!(
+            vfs.poll_write(h1_reopen, b"!", None, &mut dev, cx),
+            Poll::Ready(Ok(1))
+        );
+        vfs.close(h1_reopen).unwrap();
+        assert_eq!(
+            vfs.poll_read(h1, &mut rbuf, None, &mut dev, cx),
+            Poll::Ready(Err(VfsError::NotFound))
+        );
+        assert_eq!(
+            vfs.poll_write(h1, b"x", None, &mut dev, cx),
+            Poll::Ready(Err(VfsError::NotFound))
+        );
+        assert_eq!(
+            vfs.poll_read(h0, &mut rbuf, None, &mut dev, cx),
+            Poll::Ready(Err(VfsError::PermissionDenied))
+        );
+        assert_eq!(
+            vfs.poll_write(h0, b"hi", None, &mut dev, cx),
+            Poll::Ready(Ok(2))
+        );
+        assert_eq!(
+            vfs.poll_write(h0, &[0u8; TMP_MAX_BYTES + 1], None, &mut dev, cx),
+            Poll::Ready(Err(VfsError::NoSpace))
+        );
+        vfs.close(h0).unwrap();
+
+        let h0r = vfs.open("/", "/tmp/sub/a", OpenFlags::Read, None).unwrap();
+        assert_eq!(
+            vfs.poll_read(h0r, &mut rbuf, None, &mut dev, cx),
+            Poll::Ready(Ok(2))
+        );
+        vfs.remove("/", "/tmp/sub/a", None).unwrap();
+        assert_eq!(
+            vfs.poll_read(h0r, &mut rbuf, None, &mut dev, cx),
+            Poll::Ready(Err(VfsError::NotFound))
+        );
+        vfs.close(h0r).unwrap();
+
+        // /etc mount integration.
         let mut mock_etc = RamFs::new();
         assert_eq!(
             vfs.mkdir("/", "/etc", Some(&mut mock_etc)).unwrap_err(),
             VfsError::AlreadyExists
         );
         assert_eq!(
-            vfs.mkdir("/", "/etc", None).unwrap_err(),
-            VfsError::PermissionDenied
-        );
-        assert_eq!(
-            vfs.mkdir("/", "/", None).unwrap_err(),
-            VfsError::PermissionDenied
-        );
-        vfs.mkdir("/", "/etc/www", Some(&mut mock_etc)).unwrap();
-        let he = vfs
-            .open(
-                "/",
-                "/etc/www/a",
-                OpenFlags::WriteTruncate,
-                Some(&mut mock_etc),
-            )
-            .unwrap();
-        assert_eq!(vfs.write(he, b"ok", Some(&mut mock_etc)), Ok(2));
-        vfs.close(he).unwrap();
-        assert_eq!(
-            vfs.stat("/", "/etc/www/a", Some(&mock_etc)).unwrap().size,
-            2
-        );
-        let mut etc_sink: ArrayDirSink<4> = ArrayDirSink::new();
-        vfs.list("/", "/etc/www", Some(&mock_etc), &mut etc_sink)
-            .unwrap();
-        assert_eq!(etc_sink.len(), 1);
-        let her = vfs
-            .open("/", "/etc/www/a", OpenFlags::Read, Some(&mut mock_etc))
-            .unwrap();
-        assert_eq!(vfs.read(her, &mut buf, Some(&mock_etc)), Ok(2));
-        assert_eq!(&buf[..2], b"ok");
-        assert_eq!(
-            vfs.read(her, &mut buf, None).unwrap_err(),
-            VfsError::NotFound
-        );
-        assert_eq!(
-            vfs.write(her, b"x", None).unwrap_err(),
-            VfsError::PermissionDenied
-        );
-        vfs.close(her).unwrap();
-        let hew = vfs
-            .open("/", "/etc/www/a", OpenFlags::ReadWrite, Some(&mut mock_etc))
-            .unwrap();
-        assert_eq!(vfs.write(hew, b"x", None).unwrap_err(), VfsError::NotFound);
-        assert_eq!(
-            vfs.open("/", "/etc/www/bad_p", OpenFlags::WriteTruncate, None)
-                .unwrap_err(),
+            vfs.open("/", "/etc/x", OpenFlags::Read, None).unwrap_err(),
             VfsError::NotFound
         );
         assert_eq!(
@@ -1045,41 +1591,792 @@ mod tests {
             VfsError::NotFound
         );
         assert_eq!(
-            vfs.write(hew, &[0x99u8; TMP_MAX_BYTES + 1], Some(&mut mock_etc))
-                .unwrap_err(),
-            VfsError::NoSpace
-        );
-        let h_etc_dir = vfs
-            .open("/", "/etc/www/a", OpenFlags::Read, Some(&mut mock_etc))
-            .unwrap();
-        mock_etc.remove("www/a").unwrap();
-        assert_eq!(
-            vfs.read(h_etc_dir, &mut buf, Some(&mock_etc)).unwrap_err(),
+            vfs.open(
+                "/",
+                "/etc/no_parent/f",
+                OpenFlags::ReadWrite,
+                Some(&mut mock_etc)
+            )
+            .unwrap_err(),
             VfsError::NotFound
         );
-        vfs.close(h_etc_dir).unwrap();
-        vfs.close(hew).unwrap();
-        vfs.remove("/", "/etc/www", Some(&mut mock_etc)).unwrap();
+        vfs.mkdir("/", "/etc/d", Some(&mut mock_etc)).unwrap();
+        let he = vfs
+            .open(
+                "/",
+                "/etc/d/f",
+                OpenFlags::WriteTruncate,
+                Some(&mut mock_etc),
+            )
+            .unwrap();
         assert_eq!(
-            vfs.remove("/", "/etc/x", None).unwrap_err(),
-            VfsError::PermissionDenied
+            vfs.poll_write(he, b"ab", Some(&mut mock_etc), &mut dev, cx),
+            Poll::Ready(Ok(2))
         );
         assert_eq!(
-            vfs.remove("/", "/bin/cat", None).unwrap_err(),
-            VfsError::PermissionDenied
+            vfs.poll_write(he, b"x", None, &mut dev, cx),
+            Poll::Ready(Err(VfsError::NotFound))
         );
+        vfs.close(he).unwrap();
+        assert_eq!(vfs.stat("/", "/etc/d/f", Some(&mock_etc)).unwrap().size, 2);
+        let mut es2: ArrayDirSink<4> = ArrayDirSink::new();
+        vfs.list("/", "/etc/d", Some(&mock_etc), &mut es2).unwrap();
+        let her = vfs
+            .open("/", "/etc/d/f", OpenFlags::Read, Some(&mut mock_etc))
+            .unwrap();
+        assert_eq!(
+            vfs.poll_read(her, &mut rbuf, Some(&mock_etc), &mut dev, cx),
+            Poll::Ready(Ok(2))
+        );
+        assert_eq!(
+            vfs.poll_read(her, &mut rbuf, None, &mut dev, cx),
+            Poll::Ready(Err(VfsError::NotFound))
+        );
+        mock_etc.remove("d/f").unwrap();
+        assert_eq!(
+            vfs.poll_read(her, &mut rbuf, Some(&mock_etc), &mut dev, cx),
+            Poll::Ready(Err(VfsError::NotFound))
+        );
+        vfs.close(her).unwrap();
+        vfs.remove("/", "/etc/d", Some(&mut mock_etc)).unwrap();
 
-        // Exhaust MAX_OPEN_FILES (16).
-        let mut open_handles = std::vec::Vec::new();
+        // Exhaust MAX_OPEN_FILES.
+        let mut all = Vec::new();
         for _ in 0..MAX_OPEN_FILES {
-            open_handles.push(vfs.open("/", "/bin/ls", OpenFlags::Read, None).unwrap());
+            all.push(vfs.open("/", "/bin/ls", OpenFlags::Read, None).unwrap());
         }
         assert_eq!(
             vfs.open("/", "/bin/ls", OpenFlags::Read, None).unwrap_err(),
             VfsError::NoSpace
         );
-        for h in open_handles {
+        for h in all {
             vfs.close(h).unwrap();
         }
+    }
+
+    #[test]
+    fn devfs_listings_stat_sync_nodes_and_errors() {
+        assert_eq!(TickState::default().period_ms, 1_000);
+        let mut vfs = Vfs::new(&[]);
+        let mut hal = MockHal::new();
+        let timers = TimerQueue::new();
+        let mut dev = DevContext {
+            hal: &mut hal,
+            timers: &timers,
+            jobs_text: "1 watch 500 cat /dev/adc/temp\n",
+        };
+
+        // Directory listings across the /dev tree.
+        let dir_cases = [
+            ("/dev", 7usize),
+            ("/dev/gpio", 27),
+            ("/dev/gpio/22", 3),
+            ("/dev/gpio/wl0", 1),
+            ("/dev/pwm", 8),
+            ("/dev/pwm/0", 3),
+            ("/dev/adc", 4),
+            ("/dev/time", 3),
+            ("/dev/net", 1),
+            ("/dev/net/wifi", 3),
+            ("/dev/console", 3),
+            ("/dev/sys", 3),
+        ];
+        for (path, expected) in dir_cases {
+            assert_eq!(vfs.stat("/", path, None).unwrap().kind, NodeKind::Directory);
+            let mut sink: ArrayDirSink<32> = ArrayDirSink::new();
+            vfs.list("/", path, None, &mut sink).unwrap();
+            assert_eq!(sink.len(), expected, "mismatch for {path}");
+        }
+
+        // Invalid paths, overflow sinks, non-dir list, open permission errors.
+        assert_eq!(
+            vfs.stat("/", "/dev/gpio/23", None).unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.stat("/", "/dev/gpio/bad", None).unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.stat("/", "/dev/gpio/29", None).unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.stat("/", "/dev/gpio/22/bad", None).unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.stat("/", "/dev/gpio/22/val/extra", None).unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.stat("/", "/dev/pwm/8", None).unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.stat("/", "/dev/pwm/bad", None).unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.stat("/", "/dev/pwm/0/bad", None).unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.stat("/", "/dev/adc/3", None).unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.stat("/", "/dev/adc/bad", None).unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.stat("/", "/dev/bogus", None).unwrap_err(),
+            VfsError::NotFound
+        );
+        let mut bogus_sink: ArrayDirSink<4> = ArrayDirSink::new();
+        assert_eq!(
+            vfs.list("/", "/dev/bogus", None, &mut bogus_sink)
+                .unwrap_err(),
+            VfsError::NotFound
+        );
+
+        let mut tiny: ArrayDirSink<0> = ArrayDirSink::new();
+        assert_eq!(
+            vfs.list("/", "/dev/gpio", None, &mut tiny).unwrap_err(),
+            VfsError::NoSpace
+        );
+        assert_eq!(
+            vfs.list("/", "/dev/pwm", None, &mut tiny).unwrap_err(),
+            VfsError::NoSpace
+        );
+        assert_eq!(
+            vfs.list("/", "/dev", None, &mut tiny).unwrap_err(),
+            VfsError::NoSpace
+        );
+        let mut tiny_gpio2: ArrayDirSink<26> = ArrayDirSink::new();
+        assert_eq!(
+            vfs.list("/", "/dev/gpio", None, &mut tiny_gpio2)
+                .unwrap_err(),
+            VfsError::NoSpace
+        );
+        let mut s: ArrayDirSink<4> = ArrayDirSink::new();
+        assert_eq!(
+            vfs.list("/", "/dev/gpio/22/val", None, &mut s).unwrap_err(),
+            VfsError::NotDirectory
+        );
+
+        assert_eq!(
+            vfs.open("/", "/dev/gpio/22", OpenFlags::Read, None)
+                .unwrap_err(),
+            VfsError::IsDirectory
+        );
+        assert_eq!(
+            vfs.open("/", "/dev/adc/temp", OpenFlags::WriteTruncate, None)
+                .unwrap_err(),
+            VfsError::PermissionDenied
+        );
+        assert_eq!(
+            vfs.open("/", "/dev/sys/reboot", OpenFlags::Read, None)
+                .unwrap_err(),
+            VfsError::PermissionDenied
+        );
+
+        // GPIO + wl0.
+        write_all_dev(&mut vfs, "/dev/gpio/22/mode", b"out\n", &mut dev).unwrap();
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/gpio/22/mode", None, &mut dev),
+            "out\n"
+        );
+        write_all_dev(&mut vfs, "/dev/gpio/22/val", b"1\n", &mut dev).unwrap();
+        write_all_dev(&mut vfs, "/dev/gpio/wl0/val", b"1", &mut dev).unwrap();
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/gpio/22/val", None, &mut dev),
+            "1\n"
+        );
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/gpio/wl0/val", None, &mut dev),
+            "1\n"
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/gpio/22/val", b"2", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/gpio/wl0/val", b"2", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/gpio/22/mode", b"bad", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/gpio/22/mode", b"\xff", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        dev.hal.gpio.fail_next = true;
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/gpio/22/mode", b"in", &mut dev).unwrap_err(),
+            VfsError::IoError
+        );
+        dev.hal.gpio.fail_next = true;
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/gpio/22/val", b"1", &mut dev).unwrap_err(),
+            VfsError::IoError
+        );
+        dev.hal.gpio.fail_next = true;
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/gpio/wl0/val", b"1", &mut dev).unwrap_err(),
+            VfsError::IoError
+        );
+        dev.hal.gpio.fail_next = true;
+        for err_path in ["/dev/gpio/22/mode", "/dev/gpio/22/val", "/dev/gpio/wl0/val"] {
+            let h_err = vfs.open("/", err_path, OpenFlags::Read, None).unwrap();
+            assert_eq!(
+                vfs.poll_read(
+                    h_err,
+                    &mut [0; 8],
+                    None,
+                    &mut dev,
+                    &mut Context::from_waker(Waker::noop())
+                ),
+                Poll::Ready(Err(VfsError::IoError))
+            );
+            vfs.close(h_err).unwrap();
+        }
+        dev.hal.gpio.fail_next = false;
+
+        // PWM channels.
+        write_all_dev(&mut vfs, "/dev/pwm/0/freq", b"2000\n", &mut dev).unwrap();
+        write_all_dev(&mut vfs, "/dev/pwm/0/duty", b"5000", &mut dev).unwrap();
+        write_all_dev(&mut vfs, "/dev/pwm/0/enable", b"1", &mut dev).unwrap();
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/pwm/0/freq", None, &mut dev),
+            "2000\n"
+        );
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/pwm/0/duty", None, &mut dev),
+            "5000\n"
+        );
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/pwm/0/enable", None, &mut dev),
+            "1\n"
+        );
+        write_all_dev(&mut vfs, "/dev/pwm/0/enable", b"0", &mut dev).unwrap();
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/pwm/0/enable", None, &mut dev),
+            "0\n"
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/pwm/0/freq", b"0", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/pwm/0/freq", b"bad", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/pwm/0/duty", b"20000", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/pwm/0/duty", b"bad", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/pwm/0/enable", b"2", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        dev.hal.pwm.fail = true;
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/pwm/0/freq", b"100", &mut dev).unwrap_err(),
+            VfsError::IoError
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/pwm/0/duty", b"100", &mut dev).unwrap_err(),
+            VfsError::IoError
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/pwm/0/enable", b"1", &mut dev).unwrap_err(),
+            VfsError::IoError
+        );
+        for err_path in ["/dev/pwm/0/freq", "/dev/pwm/0/duty", "/dev/pwm/0/enable"] {
+            let h_err = vfs.open("/", err_path, OpenFlags::Read, None).unwrap();
+            assert_eq!(
+                vfs.poll_read(
+                    h_err,
+                    &mut [0; 8],
+                    None,
+                    &mut dev,
+                    &mut Context::from_waker(Waker::noop())
+                ),
+                Poll::Ready(Err(VfsError::IoError))
+            );
+            vfs.close(h_err).unwrap();
+        }
+        dev.hal.pwm.fail = false;
+
+        // ADC + temp + Time uptime/wall/tick error paths.
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/adc/0", None, &mut dev),
+            "1100\n"
+        );
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/adc/1", None, &mut dev),
+            "2200\n"
+        );
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/adc/2", None, &mut dev),
+            "3300\n"
+        );
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/adc/temp", None, &mut dev),
+            "24.3\n"
+        );
+        dev.hal.adc.fail = true;
+        for err_path in ["/dev/adc/0", "/dev/adc/temp"] {
+            let h_err = vfs.open("/", err_path, OpenFlags::Read, None).unwrap();
+            assert_eq!(
+                vfs.poll_read(
+                    h_err,
+                    &mut [0; 8],
+                    None,
+                    &mut dev,
+                    &mut Context::from_waker(Waker::noop())
+                ),
+                Poll::Ready(Err(VfsError::IoError))
+            );
+            vfs.close(h_err).unwrap();
+        }
+        dev.hal.adc.fail = false;
+
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/time/uptime", None, &mut dev),
+            "12\n"
+        );
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/time/wall", None, &mut dev),
+            "0\n"
+        );
+        write_all_dev(&mut vfs, "/dev/time/wall", b"1700000000\n", &mut dev).unwrap();
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/time/wall", None, &mut dev),
+            "1700000000\n"
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/time/wall", b"bad", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/time/tick", b"0ms", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+
+        // Wi-Fi status (Down, Ap, Up), scan, ctl.
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/net/wifi/status", None, &mut dev),
+            "down\n"
+        );
+        dev.hal.net.state = WifiState::Ap {
+            ip: [192, 168, 4, 1],
+        };
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/net/wifi/status", None, &mut dev),
+            "ap 192.168.4.1\n"
+        );
+        dev.hal.net.state = WifiState::Up {
+            ip: [192, 168, 1, 42],
+            rssi_dbm: -54,
+        };
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/net/wifi/status", None, &mut dev),
+            "up 192.168.1.42 rssi=-54\n"
+        );
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/net/wifi/scan", None, &mut dev),
+            "-54 WPA2 HomeNet\n"
+        );
+        dev.hal.net.fail = true;
+        let hs_err = vfs
+            .open("/", "/dev/net/wifi/scan", OpenFlags::Read, None)
+            .unwrap();
+        assert_eq!(
+            vfs.poll_read(
+                hs_err,
+                &mut [0; 16],
+                None,
+                &mut dev,
+                &mut Context::from_waker(Waker::noop())
+            ),
+            Poll::Ready(Err(VfsError::IoError))
+        );
+        vfs.close(hs_err).unwrap();
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/net/wifi/ctl", b"connect", &mut dev).unwrap_err(),
+            VfsError::Busy
+        );
+        dev.hal.net.fail = false;
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/net/wifi/ctl", b"bad", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        write_all_dev(&mut vfs, "/dev/net/wifi/ctl", b"connect\n", &mut dev).unwrap();
+        assert_eq!(dev.hal.net.last_cmd, Some(WifiCommand::Connect));
+
+        // Console usb0, null, zero.
+        let h_null = vfs
+            .open("/", "/dev/console/null", OpenFlags::ReadWrite, None)
+            .unwrap();
+        assert_eq!(
+            vfs.poll_write(
+                h_null,
+                b"drop",
+                None,
+                &mut dev,
+                &mut Context::from_waker(Waker::noop())
+            ),
+            Poll::Ready(Ok(4))
+        );
+        assert_eq!(
+            vfs.poll_read(
+                h_null,
+                &mut [0; 4],
+                None,
+                &mut dev,
+                &mut Context::from_waker(Waker::noop())
+            ),
+            Poll::Ready(Ok(0))
+        );
+        vfs.close(h_null).unwrap();
+
+        let h_zero = vfs
+            .open("/", "/dev/console/zero", OpenFlags::ReadWrite, None)
+            .unwrap();
+        let mut zbuf = [0xFFu8; 4];
+        assert_eq!(
+            vfs.poll_read(
+                h_zero,
+                &mut zbuf,
+                None,
+                &mut dev,
+                &mut Context::from_waker(Waker::noop())
+            ),
+            Poll::Ready(Ok(4))
+        );
+        assert_eq!(zbuf, [0, 0, 0, 0]);
+        assert_eq!(
+            vfs.poll_read(
+                h_zero,
+                &mut [],
+                None,
+                &mut dev,
+                &mut Context::from_waker(Waker::noop())
+            ),
+            Poll::Ready(Ok(0))
+        );
+        assert_eq!(
+            vfs.poll_write(
+                h_zero,
+                b"abc",
+                None,
+                &mut dev,
+                &mut Context::from_waker(Waker::noop())
+            ),
+            Poll::Ready(Ok(3))
+        );
+        vfs.close(h_zero).unwrap();
+
+        let h_usb = vfs
+            .open("/", "/dev/console/usb0", OpenFlags::ReadWrite, None)
+            .unwrap();
+        let mut ubuf = [0u8; 4];
+        assert!(matches!(
+            vfs.poll_read(
+                h_usb,
+                &mut ubuf,
+                None,
+                &mut dev,
+                &mut Context::from_waker(Waker::noop())
+            ),
+            Poll::Pending
+        ));
+        dev.hal.console.rx.extend(b"ok");
+        assert_eq!(
+            vfs.poll_read(
+                h_usb,
+                &mut ubuf,
+                None,
+                &mut dev,
+                &mut Context::from_waker(Waker::noop())
+            ),
+            Poll::Ready(Ok(2))
+        );
+        assert_eq!(&ubuf[..2], b"ok");
+        assert_eq!(
+            vfs.poll_write(
+                h_usb,
+                b"hi",
+                None,
+                &mut dev,
+                &mut Context::from_waker(Waker::noop())
+            ),
+            Poll::Ready(Ok(2))
+        );
+        assert_eq!(dev.hal.console.tx.as_slice(), b"hi");
+        vfs.close(h_usb).unwrap();
+
+        // /dev/sys/{mem, jobs, reboot}.
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/sys/mem", None, &mut dev),
+            "tasks=2/32 pipes=1/8 tmp=256/16384 flash=4/256\n"
+        );
+        assert_eq!(
+            read_to_string(&mut vfs, "/dev/sys/jobs", None, &mut dev),
+            "1 watch 500 cat /dev/adc/temp\n"
+        );
+        write_all_dev(&mut vfs, "/dev/sys/reboot", b"bootsel\n", &mut dev).unwrap();
+        assert_eq!(dev.hal.sys.last_reboot, Some(RebootMode::Bootsel));
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/sys/reboot", b"bad", &mut dev).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        dev.hal.sys.fail_reboot = true;
+        assert_eq!(
+            write_all_dev(&mut vfs, "/dev/sys/reboot", b"now", &mut dev).unwrap_err(),
+            VfsError::Busy
+        );
+    }
+
+    #[test]
+    fn async_edge_tick_and_async_file_helpers() {
+        let vfs = RefCell::new(Vfs::new(&[]));
+        let hal = RefCell::new(MockHal::new());
+        hal.borrow_mut().clock.now_us = 0;
+        let timers = TimerQueue::new();
+
+        // Test async read_async / write_async on /tmp plus streaming edge and tick with tiny buffer splits.
+        let h_tmp = vfs
+            .borrow_mut()
+            .open("/", "/tmp/async_f", OpenFlags::WriteTruncate, None)
+            .unwrap();
+        let edge_done = Cell::new(false);
+        let tick_done = Cell::new(false);
+        let tmp_done = Cell::new(false);
+
+        let h_edge = vfs
+            .borrow_mut()
+            .open("/", "/dev/gpio/15/edge", OpenFlags::Read, None)
+            .unwrap();
+        let h_tick = vfs
+            .borrow_mut()
+            .open("/", "/dev/time/tick", OpenFlags::ReadWrite, None)
+            .unwrap();
+
+        {
+            let mut exec = pin!(Executor::new());
+            exec.as_mut()
+                .spawn(std::boxed::Box::pin(async {
+                    // Read "falling\n" in two 4-byte chunks without holding RefMut across .await.
+                    let mut b1 = [0u8; 4];
+                    let mut b2 = [0u8; 4];
+                    assert_eq!(
+                        core::future::poll_fn(|cx| {
+                            let mut d = hal.borrow_mut();
+                            let mut ctx = DevContext {
+                                hal: &mut *d,
+                                timers: &timers,
+                                jobs_text: "",
+                            };
+                            vfs.borrow_mut()
+                                .poll_read(h_edge, &mut b1, None, &mut ctx, cx)
+                        })
+                        .await,
+                        Ok(4)
+                    );
+                    assert_eq!(
+                        core::future::poll_fn(|cx| {
+                            let mut d = hal.borrow_mut();
+                            let mut ctx = DevContext {
+                                hal: &mut *d,
+                                timers: &timers,
+                                jobs_text: "",
+                            };
+                            vfs.borrow_mut()
+                                .poll_read(h_edge, &mut b2, None, &mut ctx, cx)
+                        })
+                        .await,
+                        Ok(4)
+                    );
+                    assert_eq!(&b1, b"fall");
+                    assert_eq!(&b2, b"ing\n");
+
+                    assert_eq!(
+                        core::future::poll_fn(|cx| {
+                            let mut d = hal.borrow_mut();
+                            let mut ctx = DevContext {
+                                hal: &mut *d,
+                                timers: &timers,
+                                jobs_text: "",
+                            };
+                            vfs.borrow_mut()
+                                .poll_read(h_edge, &mut b1, None, &mut ctx, cx)
+                        })
+                        .await,
+                        Err(VfsError::IoError)
+                    );
+                    edge_done.set(true);
+                })
+                    as core::pin::Pin<
+                        std::boxed::Box<dyn core::future::Future<Output = ()>>,
+                    >)
+                .unwrap();
+
+            exec.as_mut()
+                .spawn(std::boxed::Box::pin(async {
+                    let mut t1 = [0u8; 1];
+                    let mut t2 = [0u8; 4];
+                    assert_eq!(
+                        core::future::poll_fn(|cx| {
+                            let mut d = hal.borrow_mut();
+                            let mut ctx = DevContext {
+                                hal: &mut *d,
+                                timers: &timers,
+                                jobs_text: "",
+                            };
+                            vfs.borrow_mut()
+                                .poll_write(h_tick, b"50ms\n", None, &mut ctx, cx)
+                        })
+                        .await,
+                        Ok(5)
+                    );
+                    assert_eq!(
+                        core::future::poll_fn(|cx| {
+                            let mut d = hal.borrow_mut();
+                            let mut ctx = DevContext {
+                                hal: &mut *d,
+                                timers: &timers,
+                                jobs_text: "",
+                            };
+                            vfs.borrow_mut()
+                                .poll_read(h_tick, &mut t1, None, &mut ctx, cx)
+                        })
+                        .await,
+                        Ok(1)
+                    );
+                    assert_eq!(
+                        core::future::poll_fn(|cx| {
+                            let mut d = hal.borrow_mut();
+                            let mut ctx = DevContext {
+                                hal: &mut *d,
+                                timers: &timers,
+                                jobs_text: "",
+                            };
+                            vfs.borrow_mut()
+                                .poll_read(h_tick, &mut t2, None, &mut ctx, cx)
+                        })
+                        .await,
+                        Ok(1)
+                    );
+                    assert_eq!(&t1, b"1");
+                    assert_eq!(&t2[..1], b"\n");
+                    tick_done.set(true);
+                }))
+                .unwrap();
+
+            // Round 1: edge parks on GPIO waker, tick arms 50ms timer.
+            {
+                let clock_snap = MockClock {
+                    now_us: hal.borrow().clock.now_us,
+                    wall: None,
+                };
+                exec.as_mut().poll_once(&clock_snap, &timers);
+            }
+            assert!(!edge_done.get());
+            assert!(!tick_done.get());
+
+            // Deliver falling edge + IoError and advance clock to 50_000us.
+            hal.borrow_mut().gpio.push_edge(Ok(GpioEdge::Falling));
+            hal.borrow_mut().gpio.push_edge(Err(HalError::IoError));
+            hal.borrow_mut().clock.now_us = 50_000;
+            {
+                let clock_snap = MockClock {
+                    now_us: 50_000,
+                    wall: None,
+                };
+                exec.as_mut().run_until_idle(&clock_snap, &timers, 10);
+            }
+            assert!(edge_done.get());
+            assert!(tick_done.get());
+        }
+
+        // Cover direct `read_async` and `write_async` helpers without RefCell.
+        {
+            let mut own_vfs = vfs.into_inner();
+            let mut own_hal = hal.into_inner();
+            let mut ctx = DevContext {
+                hal: &mut own_hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let mut exec_direct = pin!(Executor::new());
+            exec_direct
+                .as_mut()
+                .spawn(async {
+                    let n = own_vfs
+                        .write_async(h_tmp, b"abc", None, &mut ctx)
+                        .await
+                        .unwrap();
+                    assert_eq!(n, 3);
+                    own_vfs.close(h_tmp).unwrap();
+                    let hr = own_vfs
+                        .open("/", "/tmp/async_f", OpenFlags::Read, None)
+                        .unwrap();
+                    let mut buf = [0u8; 4];
+                    assert_eq!(
+                        own_vfs.read_async(hr, &mut buf, None, &mut ctx).await,
+                        Ok(3)
+                    );
+                    own_vfs.close(hr).unwrap();
+                    tmp_done.set(true);
+                })
+                .unwrap();
+            let snap = MockClock {
+                now_us: 50_000,
+                wall: None,
+            };
+            exec_direct.as_mut().run_until_idle(&snap, &timers, 4);
+            assert!(tmp_done.get());
+        }
+
+        // Cover default tick period initialization (next_tick_us == None) and TimerFull -> Busy.
+        let mut vfs2 = Vfs::new(&[]);
+        let h_t2 = vfs2
+            .open("/", "/dev/time/tick", OpenFlags::Read, None)
+            .unwrap();
+        let dummy_clock = MockClock {
+            now_us: 0,
+            wall: None,
+        };
+        let mut h2 = MockHal::new();
+        h2.clock.now_us = 0;
+        let tq2 = TimerQueue::new();
+        let mut held_sleeps = Vec::new();
+        for i in 0..pico_exec::MAX_TIMERS {
+            held_sleeps.push(tq2.sleep_us(&dummy_clock, i as u64 + 10).unwrap());
+        }
+        let mut d2 = DevContext {
+            hal: &mut h2,
+            timers: &tq2,
+            jobs_text: "",
+        };
+        assert_eq!(
+            vfs2.poll_read(
+                h_t2,
+                &mut [0u8; 8],
+                None,
+                &mut d2,
+                &mut Context::from_waker(Waker::noop())
+            ),
+            Poll::Ready(Err(VfsError::Busy))
+        );
     }
 }

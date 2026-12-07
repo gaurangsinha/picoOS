@@ -61,6 +61,7 @@ version = "0.1.0"
 name = "pico-vfs"
 version = "0.1.0"
 dependencies = [
+ "pico-exec",
  "pico-hal-traits",
 ]
 
