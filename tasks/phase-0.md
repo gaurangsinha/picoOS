@@ -17,7 +17,7 @@ Goal: Establish the Rust Cargo workspace, `#![no_std]` lint rules, RP2040 cross-
   - **Scope:** Build a `syn`-based Rust AST checker inside `xtask` that inspects non-test code in every core OS crate (`crates/pico-*`, excluding `pico-sim`) and rejects: (a) any boolean decision (`if`, `while`, `match` guard, or boolean assignment) containing more than 2 atomic boolean conditions, (b) `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unreachable!()`, unchecked `slice[i]`, or `#[coverage(off)]`/`#[no_coverage]`. Include positive and negative fixture test cases for `xtask` itself.
   - **Measurable Outcome:** `cargo test -p xtask` passes all positive/negative AST fixture tests (e.g., `(a && b) || c` fails with exact `file:line`, while `a && b` and `a || b` pass), and running the linter against the Phase 0 workspace exits `0`.
 
-- [ ] **P0-04: Coverage Gate Integration (`cargo xtask mcdc`)**
+- [x] **P0-04: Coverage Gate Integration (`cargo xtask mcdc`)**
   - **Dependencies:** P0-03
   - **Scope:** Wire `cargo xtask mcdc` to run in sequence: (1) AST structural MC/DC check, (2) `cargo +nightly llvm-cov --branch --json` across all core OS crates failing if **any** crate has `< 100.00%` line, region, function, or branch coverage, and (3) `cargo check --target thumbv6m-none-eabi` across core crates. Emit an easy-to-read per-crate summary table and uncovered-branch diagnostics on failure.
   - **Measurable Outcome:** `cargo xtask mcdc` runs end-to-end, exits `0` on the trivial initial core crates, and fails with a non-zero exit code when tested against a deliberately uncovered branch fixture.

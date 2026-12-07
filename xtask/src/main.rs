@@ -1,4 +1,5 @@
 mod env_check;
+mod mcdc;
 mod mcdc_ast;
 
 use std::path::PathBuf;
@@ -43,6 +44,21 @@ fn main() -> ExitCode {
             };
             let root = workspace_root();
             if let Err(err) = mcdc_ast::run_ast_check(&root, &selected) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        "mcdc" => {
+            let selected = match parse_crate_args(args) {
+                Ok(c) => c,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::from(2);
+                }
+            };
+            let root = workspace_root();
+            if let Err(err) = mcdc::run_mcdc(&root, &selected) {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
@@ -95,4 +111,5 @@ fn print_usage() {
     eprintln!("Commands:");
     eprintln!("  check-env [--simulate-missing <tool>]  Verify nightly, thumbv6m-none-eabi, llvm-tools, and cargo-llvm-cov");
     eprintln!("  ast-check [-p <core-crate>...]         Verify AST structural MC/DC rules across core OS crates");
+    eprintln!("  mcdc [-p <core-crate>...]              Run AST check + 100% llvm-cov --branch + thumbv6m check");
 }
