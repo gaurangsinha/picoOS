@@ -4,5 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dev-dependencies]
+pico-exec = { path = "../pico-exec" }
+pico-hal-traits = { path = "../pico-hal-traits" }
+
 [lints]
 workspace = true

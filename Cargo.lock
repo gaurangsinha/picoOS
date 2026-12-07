@@ -40,6 +40,10 @@ version = "0.1.0"
 [[package]]
 name = "pico-pipe"
 version = "0.1.0"
+dependencies = [
+ "pico-exec",
+ "pico-hal-traits",
+]
 
 [[package]]
 name = "pico-shell"

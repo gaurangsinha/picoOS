@@ -12,7 +12,7 @@ Goal: Build the custom stackless async executor, bounded async pipes, unified VF
   - **Scope:** Implement a custom `#![no_std]` stackless async executor from scratch in `crates/pico-exec`: static fixed-size task slab (32 task slots), bitmap ready-queue + inline `RawWaker` vtable (zero `alloc`), timer/deadline wait queue using `Clock`, task cancellation (`TaskHandle::cancel()`), and deterministic `poll_once()` / `run_until_idle()` entrypoints for host testing.
   - **Measurable Outcome:** Unit tests verify spawning up to capacity (`32` tasks), `TaskFull` error on the 33rd, waker-triggered wakeup, timer expiration order, and cancellation cleanup; `cargo xtask mcdc -p pico-exec` passes at `100.00%`.
 
-- [ ] **P1-03: Bounded Async Pipe Engine (`pico-pipe`)**
+- [x] **P1-03: Bounded Async Pipe Engine (`pico-pipe`)**
   - **Dependencies:** P1-02
   - **Scope:** Implement a fixed pool of `8 × 512 B` SPSC async ring-buffer pipes in `crates/pico-pipe`: `PipeReader`/`PipeWriter` halves, `async read` (waits when empty, returns `Ok(0)` on writer close), `async write` (waits when full, returns `BrokenPipe` if reader dropped), non-overlapping wrap-around ring indexing, and clean slot reclamation on drop.
   - **Measurable Outcome:** Tests cover pool exhaustion (`9th` pipe fails gracefully), wrap-around multi-KB transfers over 512 B capacity, backpressure wakeups, writer EOF, reader-drop `BrokenPipe`, and full slot reuse; `cargo xtask mcdc -p pico-pipe` passes at `100.00%`.
