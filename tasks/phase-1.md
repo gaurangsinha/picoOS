@@ -42,7 +42,7 @@ Goal: Build the custom stackless async executor, bounded async pipes, unified VF
   - **Scope:** Implement initial single-purpose tools against VFS + `pico-pipe`: `ls`, `cat`, `echo`, `tee`, `head`, `tail`, `cp`, `rm`, `mkdir`, `stat`, `jobs`, `kill`, `sleep`, `uptime`, `free`, `reboot`, and `help` (and wire their names into `/bin`).
   - **Measurable Outcome:** Every tool has positive, edge-case, bad-flag, and missing-file unit tests; `ls /bin` enumerates all 17 tools; `cargo xtask mcdc -p pico-tools` passes at `100.00%`.
 
-- [ ] **P1-09: Virtual TTY, VT100 Line Discipline & `PicoKernel` Wiring (`pico-kernel`)**
+- [x] **P1-09: Virtual TTY, VT100 Line Discipline & `PicoKernel` Wiring (`pico-kernel`)**
   - **Dependencies:** P1-05, P1-07, P1-08
   - **Scope:** Implement `VirtualTty` (VT100 line editing, backspace, arrow-key command history ring, `Ctrl-C` interrupt dispatch, `Ctrl-D` EOF) and assemble `PicoKernel<H: HalBundle>` in `crates/pico-kernel` connecting `pico-exec`, `pico-pipe`, `pico-vfs`, `pico-shell`, `pico-tools`, and `/dev/console/usb0`.
   - **Measurable Outcome:** Automated end-to-end kernel tests boot `PicoKernel` over a virtual console stream, edit a command with backspace/history, run `echo 1 | tee /dev/gpio/22/val > /dev/gpio/wl0/val`, read `/dev/sys/mem`, and trigger `Ctrl-C` on a sleeping job; `cargo xtask mcdc -p pico-kernel` passes at `100.00%`.
