@@ -1,5 +1,7 @@
 mod env_check;
+mod mcdc_ast;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -31,6 +33,21 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "ast-check" => {
+            let selected = match parse_crate_args(args) {
+                Ok(c) => c,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::from(2);
+                }
+            };
+            let root = workspace_root();
+            if let Err(err) = mcdc_ast::run_ast_check(&root, &selected) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
         other => {
             eprintln!("error: unknown xtask command `{other}`");
             print_usage();
@@ -39,8 +56,43 @@ fn main() -> ExitCode {
     }
 }
 
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn parse_crate_args(mut args: impl Iterator<Item = String>) -> Result<Vec<&'static str>, String> {
+    let mut selected = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "-p" || arg == "--package" {
+            let Some(name) = args.next() else {
+                return Err(format!("{arg} requires a core crate name"));
+            };
+            let Some(&known) = mcdc_ast::CORE_CRATES.iter().find(|&&c| c == name) else {
+                return Err(format!(
+                    "unknown or non-core crate `{name}` (expected one of: {})",
+                    mcdc_ast::CORE_CRATES.join(", ")
+                ));
+            };
+            if !selected.contains(&known) {
+                selected.push(known);
+            }
+        } else {
+            return Err(format!("unknown argument `{arg}`"));
+        }
+    }
+    if selected.is_empty() {
+        Ok(mcdc_ast::CORE_CRATES.to_vec())
+    } else {
+        Ok(selected)
+    }
+}
+
 fn print_usage() {
     eprintln!("Usage: cargo xtask <COMMAND>");
     eprintln!("Commands:");
     eprintln!("  check-env [--simulate-missing <tool>]  Verify nightly, thumbv6m-none-eabi, llvm-tools, and cargo-llvm-cov");
+    eprintln!("  ast-check [-p <core-crate>...]         Verify AST structural MC/DC rules across core OS crates");
 }

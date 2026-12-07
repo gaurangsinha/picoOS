@@ -12,7 +12,7 @@ Goal: Establish the Rust Cargo workspace, `#![no_std]` lint rules, RP2040 cross-
   - **Scope:** Create root `Cargo.toml` workspace containing `crates/pico-hal-traits`, `crates/pico-exec`, `crates/pico-pipe`, `crates/pico-flashfs`, `crates/pico-vfs`, `crates/pico-shell`, `crates/pico-tools`, `crates/pico-net-svc`, `crates/pico-kernel`, `crates/pico-sim`, `firmware/pico-w-bsp`, and `xtask`. Configure workspace Clippy/Rustc lints denying `unwrap_used`, `expect_used`, `panic`, `todo`, `unreachable`, and `indexing_slicing` in core `#![no_std]` crates, and verify `no_std` compilation without `alloc`.
   - **Measurable Outcome:** `cargo check --workspace` passes on host and `cargo check --target thumbv6m-none-eabi -p pico-hal-traits -p pico-exec -p pico-pipe -p pico-flashfs -p pico-vfs -p pico-shell -p pico-tools -p pico-net-svc -p pico-kernel` exits `0` with zero warnings.
 
-- [ ] **P0-03: AST Structural MC/DC Linter in `xtask`**
+- [x] **P0-03: AST Structural MC/DC Linter in `xtask`**
   - **Dependencies:** P0-02
   - **Scope:** Build a `syn`-based Rust AST checker inside `xtask` that inspects non-test code in every core OS crate (`crates/pico-*`, excluding `pico-sim`) and rejects: (a) any boolean decision (`if`, `while`, `match` guard, or boolean assignment) containing more than 2 atomic boolean conditions, (b) `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unreachable!()`, unchecked `slice[i]`, or `#[coverage(off)]`/`#[no_coverage]`. Include positive and negative fixture test cases for `xtask` itself.
   - **Measurable Outcome:** `cargo test -p xtask` passes all positive/negative AST fixture tests (e.g., `(a && b) || c` fails with exact `file:line`, while `a && b` and `a || b` pass), and running the linter against the Phase 0 workspace exits `0`.
