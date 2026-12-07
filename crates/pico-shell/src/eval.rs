@@ -1,9 +1,9 @@
-use core::task::Context;
+use core::task::{Context, Poll};
 
 use pico_exec::TimerQueue;
-use pico_hal_traits::HalBundle;
+use pico_hal_traits::{FlashDevice, HalBundle};
 use pico_pipe::{PipePool, PipeReadEnd};
-use pico_vfs::{DevContext, MountFs, OpenFlags, Vfs, MAX_PATH_LEN};
+use pico_vfs::{DevContext, FileHandle, MountFs, OpenFlags, Vfs, VfsError, MAX_PATH_LEN};
 
 use crate::ast::{
     CommandSpec, Connector, ParseError, ParsedLine, PipelineSpec, TextSpan, WordPartKind, WordRef,
@@ -16,6 +16,7 @@ use crate::io::{
 };
 use crate::jobs::{reborrow_etc, JobTable, PipelineRun, StageEntry};
 use crate::parser::parse_line;
+use crate::script::{ScriptLine, ScriptState};
 
 /// Outcome of one non-blocking [`Shell::poll`] step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +276,7 @@ pub struct Shell<T> {
     env: EnvTable,
     jobs: JobTable<T>,
     active: Option<ActiveEval<T>>,
+    script: Option<ScriptState>,
 }
 
 impl<T> Default for Shell<T> {
@@ -290,6 +292,7 @@ impl<T> Shell<T> {
             env: EnvTable::new(),
             jobs: JobTable::new(),
             active: None,
+            script: None,
         }
     }
 
@@ -308,9 +311,31 @@ impl<T> Shell<T> {
         &self.jobs
     }
 
-    /// Returns true if a line or foreground pipeline job is currently active.
+    /// Returns true if a script file (`sh` or `/etc/init.sh`) is currently running.
+    pub fn is_script_running(&self) -> bool {
+        self.script.is_some()
+    }
+
+    /// Returns true if a line, script, or foreground pipeline job is currently active.
     pub fn is_busy(&self) -> bool {
-        self.active.is_some() || self.jobs.has_foreground()
+        let fg = self.active.is_some() || self.script.is_some();
+        fg || self.jobs.has_foreground()
+    }
+
+    /// Opens and schedules a line-by-line script file (`sh <path>` or `/etc/init.sh`).
+    pub fn start_script<'m, F: FlashDevice>(
+        &mut self,
+        path: &str,
+        vfs: &mut Vfs,
+        etc: Option<&mut (dyn MountFs + 'm)>,
+        flash: &mut F,
+    ) -> Result<(), ShellError> {
+        if self.is_busy() {
+            return Err(ShellError::JobTableFull);
+        }
+        let fh = vfs.open_with_flash(self.env.cwd(), path, OpenFlags::Read, etc, flash)?;
+        self.script = Some(ScriptState::new(fh));
+        Ok(())
     }
 
     /// Parses `input` and schedules it for foreground/background execution via [`Shell::poll`].
@@ -323,7 +348,7 @@ impl<T> Shell<T> {
         Ok(())
     }
 
-    /// Cancels only active foreground execution and nested substitutions, preserving `&` background jobs.
+    /// Cancels only active foreground execution, scripts, and nested substitutions, preserving `&` background jobs.
     pub fn handle_ctrl_c<H: HalBundle>(
         &mut self,
         vfs: &mut Vfs,
@@ -341,13 +366,17 @@ impl<T> Shell<T> {
             act.cancel_all(vfs, pipes, timers);
             had_fg = true;
         }
+        if let Some(script) = self.script.take() {
+            script.close(vfs);
+            had_fg = true;
+        }
         if had_fg {
             self.env.set_last_status(130);
         }
         had_fg
     }
 
-    /// Drives background jobs, foreground pipelines, and nested `$(...)` evaluations one step.
+    /// Drives background jobs, foreground pipelines, active scripts, and nested `$(...)` evaluations.
     #[allow(clippy::too_many_arguments)]
     pub fn poll<'m, H, F>(
         &mut self,
@@ -364,55 +393,153 @@ impl<T> Shell<T> {
         T: StageTask<H>,
         F: CommandFactory<H, Task = T>,
     {
-        let job_out = self.jobs.poll_all(
-            vfs,
-            reborrow_etc(&mut etc),
-            dev,
-            pipes,
-            &mut self.env,
-            console_out,
-            cx,
-        );
+        loop {
+            let job_out = self.jobs.poll_all(
+                vfs,
+                reborrow_etc(&mut etc),
+                dev,
+                pipes,
+                &mut self.env,
+                console_out,
+                cx,
+            );
 
-        let Some(mut act) = self.active.take() else {
-            return Ok(ShellPoll::Idle);
-        };
-
-        if let Some(fg_exit) = job_out.foreground_exit {
-            self.env.set_last_status(fg_exit);
-            act.root.last_status = fg_exit;
-            advance_after_item(&mut act.root, fg_exit);
-            if act.root.item_idx >= act.root.line.item_count() {
-                return Ok(ShellPoll::Completed(fg_exit));
+            if let Some(mut script) = self.script.take() {
+                while script.has_diag() {
+                    let slice = script.diag_pending();
+                    match console_out.poll_write(slice, cx) {
+                        Poll::Ready(Ok(n)) => script.advance_diag(n),
+                        Poll::Ready(Err(e)) => {
+                            script.close(vfs);
+                            return Err(e);
+                        }
+                        Poll::Pending => {
+                            self.script = Some(script);
+                            return Ok(ShellPoll::Pending);
+                        }
+                    }
+                }
+                self.script = Some(script);
             }
-        } else if job_out.foreground_active {
-            self.active = Some(act);
-            return Ok(ShellPoll::Pending);
-        }
 
-        let step_res = self.drive_active_eval(
-            &mut act,
-            factory,
-            vfs,
-            reborrow_etc(&mut etc),
-            dev,
-            pipes,
-            cx,
-        );
+            if let Some(mut act) = self.active.take() {
+                if let Some(fg_exit) = job_out.foreground_exit {
+                    self.env.set_last_status(fg_exit);
+                    act.root.last_status = fg_exit;
+                    advance_after_item(&mut act.root, fg_exit);
+                    if act.root.item_idx >= act.root.line.item_count() {
+                        if let Some(script) = self.script.as_mut() {
+                            script.record_exit_status(fg_exit);
+                            continue;
+                        }
+                        return Ok(ShellPoll::Completed(fg_exit));
+                    }
+                } else if job_out.foreground_active {
+                    self.active = Some(act);
+                    return Ok(ShellPoll::Pending);
+                }
 
-        match step_res {
-            Ok(Some(final_code)) => {
-                self.env.set_last_status(final_code);
-                Ok(ShellPoll::Completed(final_code))
+                let mut started_fh = None;
+                let script_active = self.script.is_some();
+                let step_res = self.drive_active_eval(
+                    &mut act,
+                    factory,
+                    vfs,
+                    reborrow_etc(&mut etc),
+                    dev,
+                    pipes,
+                    if script_active {
+                        None
+                    } else {
+                        Some(&mut started_fh)
+                    },
+                    cx,
+                );
+
+                match step_res {
+                    Ok(Some(final_code)) => {
+                        self.env.set_last_status(final_code);
+                        if let Some(fh) = started_fh {
+                            self.script = Some(ScriptState::new(fh));
+                            continue;
+                        }
+                        if let Some(script) = self.script.as_mut() {
+                            script.record_exit_status(final_code);
+                            continue;
+                        }
+                        return Ok(ShellPoll::Completed(final_code));
+                    }
+                    Ok(None) => {
+                        let is_waiting = act.root.phase == FramePhase::WaitingPipeline;
+                        self.active = Some(act);
+                        if is_waiting {
+                            continue;
+                        }
+                        return Ok(ShellPoll::Pending);
+                    }
+                    Err(err) => {
+                        act.cancel_all(vfs, pipes, dev.timers);
+                        self.env.set_last_status(1);
+                        if let Some(script) = self.script.as_mut() {
+                            script.record_line_error(err.as_str());
+                            script.last_status = 1;
+                            script.had_error = true;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
             }
-            Ok(None) => {
-                self.active = Some(act);
-                Ok(ShellPoll::Pending)
-            }
-            Err(err) => {
-                act.cancel_all(vfs, pipes, dev.timers);
-                self.env.set_last_status(1);
-                Err(err)
+
+            let Some(mut script) = self.script.take() else {
+                return Ok(ShellPoll::Idle);
+            };
+            let etc_ref = etc.as_deref();
+            match script.poll_next_line(vfs, etc_ref, dev, cx) {
+                Poll::Ready(Ok(ScriptLine::Line { len, line_num })) => {
+                    script.cur_line = line_num;
+                    let text = script.line_str(len);
+                    match parse_line(text) {
+                        Ok(parsed) => {
+                            self.active = Some(ActiveEval::new(parsed, self.env.last_status()));
+                        }
+                        Err(ParseError::EmptyInput) => {}
+                        Err(pe) => {
+                            script.record_line_error(pe.as_str());
+                            script.last_status = 1;
+                            script.had_error = true;
+                            self.env.set_last_status(1);
+                        }
+                    }
+                    self.script = Some(script);
+                }
+                Poll::Ready(Ok(ScriptLine::Overflow(line_num))) => {
+                    script.cur_line = line_num;
+                    script.record_line_error("shell line capacity exceeded");
+                    script.last_status = 1;
+                    script.had_error = true;
+                    self.env.set_last_status(1);
+                    self.script = Some(script);
+                }
+                Poll::Ready(Ok(ScriptLine::Eof)) => {
+                    let final_code = if script.had_error && script.last_status == 0 {
+                        1
+                    } else {
+                        script.last_status
+                    };
+                    script.close(vfs);
+                    self.env.set_last_status(final_code);
+                    return Ok(ShellPoll::Completed(final_code));
+                }
+                Poll::Ready(Err(ve)) => {
+                    script.close(vfs);
+                    self.env.set_last_status(1);
+                    return Err(ShellError::Vfs(ve));
+                }
+                Poll::Pending => {
+                    self.script = Some(script);
+                    return Ok(ShellPoll::Pending);
+                }
             }
         }
     }
@@ -426,6 +553,7 @@ impl<T> Shell<T> {
         mut etc: Option<&mut (dyn MountFs + 'm)>,
         dev: &mut DevContext<'_, H>,
         pipes: &PipePool,
+        mut script_slot: Option<&mut Option<FileHandle>>,
         cx: &mut Context<'_>,
     ) -> Result<Option<u8>, ShellError>
     where
@@ -445,6 +573,7 @@ impl<T> Shell<T> {
                     reborrow_etc(&mut etc),
                     dev,
                     pipes,
+                    None,
                     cx,
                 )? {
                     StepSignal::Continue => continue,
@@ -475,6 +604,7 @@ impl<T> Shell<T> {
                     reborrow_etc(&mut etc),
                     dev,
                     pipes,
+                    None,
                     cx,
                 )? {
                     StepSignal::Continue => continue,
@@ -512,6 +642,7 @@ impl<T> Shell<T> {
                 reborrow_etc(&mut etc),
                 dev,
                 pipes,
+                script_slot.as_deref_mut(),
                 cx,
             )? {
                 StepSignal::Continue => continue,
@@ -551,6 +682,7 @@ fn step_frame<'m, H, F, T>(
     mut etc: Option<&mut (dyn MountFs + 'm)>,
     dev: &mut DevContext<'_, H>,
     pipes: &PipePool,
+    script_slot: Option<&mut Option<FileHandle>>,
     cx: &mut Context<'_>,
 ) -> Result<StepSignal, ShellError>
 where
@@ -633,6 +765,29 @@ where
         }
         advance_after_item(frame, 0);
         return Ok(StepSignal::Continue);
+    }
+
+    if frame.expanded_cmd.name() == Some("sh") {
+        let Some(slot) = script_slot else {
+            return Err(ShellError::Vfs(VfsError::InvalidInput));
+        };
+        let single_fg = stage_count == 1 && !item.background;
+        if !single_fg || frame.expanded_cmd.argc() != 2 {
+            return Err(ShellError::Vfs(VfsError::InvalidInput));
+        }
+        let arg1 = frame.expanded_cmd.arg(1).unwrap_or("");
+        if arg1.starts_with('-') {
+            return Err(ShellError::Vfs(VfsError::InvalidInput));
+        }
+        let fh = vfs.open_with_flash(
+            env_table.cwd(),
+            arg1,
+            OpenFlags::Read,
+            reborrow_etc(&mut etc),
+            dev.hal.flash_mut(),
+        )?;
+        *slot = Some(fh);
+        return Ok(StepSignal::FrameFinished(0));
     }
 
     let task = factory.create(&frame.expanded_cmd)?;

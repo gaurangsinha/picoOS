@@ -12,7 +12,7 @@ use pico_hal_traits::{Clock, ConsoleIo, FlashDevice, HalBundle, SysControl, FLAS
 use pico_pipe::PipePool;
 use pico_shell::{JobSummary, ParseError, Shell, ShellError, ShellPoll, MAX_JOBS, MAX_LINE_LEN};
 use pico_tools::{BuiltinFactory, ToolTask, TOOL_NAMES};
-use pico_vfs::{DevContext, MountFs, TextBuf, Vfs};
+use pico_vfs::{DevContext, MountFs, NodeKind, TextBuf, Vfs};
 
 pub use tty::{TtyEvent, VirtualTty, HISTORY_CAP, PROMPT, TX_RING_CAP};
 
@@ -95,6 +95,42 @@ impl<H: HalBundle> PicoKernel<H> {
         let now = self.hal.clock().now_us();
         let (_, next) = self.timers.fire_expired(now);
         next
+    }
+
+    /// Executes `/etc/init.sh` automatically if present, continuing cleanly if missing, broken, or hung.
+    pub fn boot<'m>(
+        &mut self,
+        mut etc: Option<&mut (dyn MountFs + 'm)>,
+        max_rounds: usize,
+    ) -> KernelStep {
+        let has_init = match self.vfs.stat("/", "/etc/init.sh", etc.as_deref()) {
+            Ok(stat) => stat.kind == NodeKind::File,
+            Err(_) => false,
+        };
+        if has_init {
+            let started = self
+                .shell
+                .start_script(
+                    "/etc/init.sh",
+                    &mut self.vfs,
+                    etc.as_deref_mut(),
+                    self.hal.flash_mut(),
+                )
+                .is_ok();
+            if started {
+                let step = self.run_until_idle(etc.as_deref_mut(), max_rounds);
+                if self.shell.is_script_running() {
+                    let _ = self
+                        .shell
+                        .handle_ctrl_c::<H>(&mut self.vfs, &self.pipes, &self.timers);
+                    self.tty.write_str_crlf("init.sh: aborted\n");
+                    self.tty.request_prompt();
+                    return self.run_until_idle(etc, 8);
+                }
+                return step;
+            }
+        }
+        self.run_until_idle(etc, max_rounds)
     }
 
     /// Executes one non-blocking kernel pass over timers, console RX/TX, and shell jobs.
@@ -343,6 +379,7 @@ mod tests {
         p22_mode: GpioMode,
         p22_level: GpioLevel,
         wl0: GpioLevel,
+        edges15: VecDeque<GpioEdge>,
     }
     impl GpioBank for TestGpio {
         fn set_mode(&mut self, pin: GpioPin, mode: GpioMode) -> Result<(), HalError> {
@@ -375,9 +412,14 @@ mod tests {
         }
         fn poll_edge(
             &mut self,
-            _pin: GpioPin,
+            pin: GpioPin,
             _cx: &mut Context<'_>,
         ) -> Poll<Result<GpioEdge, HalError>> {
+            if pin == GpioPin::User(15) {
+                if let Some(edge) = self.edges15.pop_front() {
+                    return Poll::Ready(Ok(edge));
+                }
+            }
             Poll::Pending
         }
     }
@@ -586,6 +628,7 @@ mod tests {
                     p22_mode: GpioMode::Input,
                     p22_level: GpioLevel::Low,
                     wl0: GpioLevel::Low,
+                    edges15: VecDeque::new(),
                 },
                 pwm: TestPwm,
                 adc: TestAdc,
@@ -929,5 +972,106 @@ mod tests {
         k3.run_until_idle(None, 32);
         let out3 = k3.hal_mut().console.take_tx();
         assert!(out3.contains("not found"), "out3={out3}");
+    }
+
+    #[test]
+    fn kernel_boot_executes_init_sh_and_handles_missing_broken_or_hung() {
+        // 1. Missing /etc/init.sh boots straight to prompt without errors
+        let mut km = PicoKernel::new(TestHal::new());
+        km.boot(None, 16);
+        let m_out = km.hal_mut().console.take_tx();
+        assert!(m_out.contains("pico> "), "m_out={m_out}");
+
+        // 2. /etc/init.sh being a directory is ignored safely
+        let mut dir_etc = pico_vfs::RamFs::new();
+        dir_etc.mkdir("init.sh").unwrap();
+        let mut kd = PicoKernel::new(TestHal::new());
+        kd.boot(Some(&mut dir_etc), 16);
+        assert!(kd.hal_mut().console.take_tx().contains("pico> "));
+
+        // 3. Persistent OnAir /etc/init.sh mounts, configures GPIO 22, and spawns background edge debounce pipeline
+        let flash = std::vec![pico_hal_traits::FLASH_ERASED_BYTE; FLASH_SECTOR_SIZE * 4];
+        let mut k1 = PicoKernel::new(TestHal::with_flash(flash));
+        k1.boot(None, 16);
+        let _ = k1.hal_mut().console.take_tx();
+        for cmd in [
+            b"echo '# OnAir init' > /etc/init.sh\r".as_slice(),
+            b"echo 'echo out > /dev/gpio/22/mode' >> /etc/init.sh\r".as_slice(),
+            b"echo 'echo 0 | tee /dev/gpio/22/val > /dev/gpio/wl0/val' >> /etc/init.sh\r".as_slice(),
+            b"echo 'cat /dev/gpio/15/edge | grep rising | debounce 50 | toggle /dev/gpio/22/val | tee /dev/gpio/wl0/val &' >> /etc/init.sh\r".as_slice(),
+        ] {
+            k1.hal_mut().console.push_input(cmd);
+            k1.run_until_idle(None, 32);
+        }
+
+        let persisted = k1.hal().flash.data.clone();
+        let mut k2 = PicoKernel::new(TestHal::with_flash(persisted));
+        k2.boot(None, 64);
+        assert_eq!(k2.hal().gpio.p22_mode, GpioMode::Output);
+        assert_eq!(k2.hal().gpio.p22_level, GpioLevel::Low);
+        assert_eq!(k2.shell().jobs().active_count(), 1);
+        assert!(k2.hal_mut().console.take_tx().contains("pico> "));
+
+        // Calling boot() while shell is busy falls back cleanly without panicking
+        k2.hal_mut().console.push_input(b"sleep 1s\r");
+        k2.run_until_idle(None, 8);
+        assert!(k2.shell().is_busy());
+        k2.boot(None, 4);
+        k2.hal_mut().console.push_input(&[0x03]);
+        k2.run_until_idle(None, 8);
+        assert!(!k2.shell().is_busy());
+        let _ = k2.hal_mut().console.take_tx();
+
+        // Inject 10ms bounce burst on GPIO 15 and advance past 50ms debounce -> flips GPIO 22 & wl0 Low -> High
+        k2.hal_mut().clock.us.set(0);
+        k2.hal_mut().gpio.edges15.push_back(GpioEdge::Rising);
+        k2.hal_mut().gpio.edges15.push_back(GpioEdge::Falling);
+        k2.run_until_idle(None, 16);
+        k2.hal_mut().clock.us.set(10_000);
+        k2.hal_mut().gpio.edges15.push_back(GpioEdge::Rising);
+        k2.run_until_idle(None, 16);
+        assert_eq!(k2.hal().gpio.p22_level, GpioLevel::Low);
+
+        k2.hal_mut().clock.us.set(65_000);
+        k2.run_until_idle(None, 32);
+        assert_eq!(k2.hal().gpio.p22_level, GpioLevel::High);
+        assert_eq!(k2.hal().gpio.wl0, GpioLevel::High);
+
+        // 4. Broken /etc/init.sh reports error lines but still runs subsequent lines and reaches prompt
+        let mut kb = PicoKernel::new(TestHal::new());
+        let mut bad_etc = pico_vfs::RamFs::new();
+        {
+            use pico_vfs::MountFs;
+            bad_etc
+                .write_at(
+                    "init.sh",
+                    0,
+                    b"echo '\nunknown_cmd\necho ok > /tmp/recovered\n",
+                    true,
+                    false,
+                )
+                .unwrap();
+        }
+        kb.boot(Some(&mut bad_etc), 64);
+        let b_out = kb.hal_mut().console.take_tx();
+        assert!(b_out.contains("sh: line 1:"), "b_out={b_out}");
+        assert!(b_out.contains("sh: line 2:"), "b_out={b_out}");
+        assert!(b_out.contains("pico> "), "b_out={b_out}");
+        assert!(kb.vfs().stat("/", "/tmp/recovered", None).is_ok());
+
+        // 5. Hung foreground /etc/init.sh is aborted safely after max_rounds
+        let mut kh = PicoKernel::new(TestHal::new());
+        let mut hung_etc = pico_vfs::RamFs::new();
+        {
+            use pico_vfs::MountFs;
+            hung_etc
+                .write_at("init.sh", 0, b"cat /dev/gpio/15/edge\n", true, false)
+                .unwrap();
+        }
+        kh.boot(Some(&mut hung_etc), 12);
+        let h_out = kh.hal_mut().console.take_tx();
+        assert!(h_out.contains("init.sh: aborted"), "h_out={h_out}");
+        assert!(h_out.contains("pico> "), "h_out={h_out}");
+        assert!(!kh.shell().is_script_running());
     }
 }

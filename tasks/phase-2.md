@@ -27,7 +27,7 @@ Goal: Build the power-loss-safe `pico-flashfs` from scratch, mount persistent `/
   - **Scope:** Implement the remaining stream & embedded utilities in `crates/pico-tools`: `grep` (line substring/invert `-v`), `cut` (`-d`, `-f`), `tr`, `wc` (`-l`, `-w`, `-c`), `cmp` (`-gt`, `-lt`, `-eq`, `-ne`), `changed` (suppress duplicate consecutive lines), `debounce <ms>`, `toggle [file]`, and `watch <ms> <cmd>`.
   - **Measurable Outcome:** Deterministic executor-time tests prove `debounce 50` collapses 10 ms bounce bursts into one event, `changed` suppresses duplicates, `toggle /dev/gpio/22/val` flips `0↔1` per input line, `watch` ticks cleanly and stops on `Ctrl-C`/`BrokenPipe`; `cargo xtask mcdc -p pico-tools` passes at `100.00%`.
 
-- [ ] **P2-06: Script Runner (`sh`) & Automatic `/etc/init.sh` Boot Execution (`pico-shell`, `pico-kernel`)**
+- [x] **P2-06: Script Runner (`sh`) & Automatic `/etc/init.sh` Boot Execution (`pico-shell`, `pico-kernel`)**
   - **Dependencies:** P1-09, P2-04, P2-05
   - **Scope:** Implement the `sh <path>` built-in to execute line-by-line scripts with `#` comment support, `$VAR` propagation, and non-zero error reporting; hook `PicoKernel::boot()` to execute `/etc/init.sh` automatically if present (continuing safely if missing or failing).
   - **Measurable Outcome:** Kernel boot tests verify `/etc/init.sh` initializes GPIO 22 and launches a background `cat /dev/gpio/15/edge | grep rising | debounce 50 | toggle /dev/gpio/22/val &` pipeline automatically on startup, and that missing/broken `init.sh` never hangs boot; `cargo xtask mcdc` passes at `100.00%`.

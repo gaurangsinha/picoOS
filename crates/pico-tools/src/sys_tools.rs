@@ -15,8 +15,8 @@ const HELP_LINES: &[&str] = &[
     "tr [-d] <s1> [2] wc [-lwc] [file]   cmp [a] <op> <b>\n",
     "changed          debounce <ms>      toggle [file]\n",
     "watch <ms> <cmd> jobs               kill <id>\n",
-    "sleep <dur>      uptime             free\n",
-    "reboot [mode]    help\n",
+    "sleep <dur>      sh <path>          uptime\n",
+    "free             reboot [mode]      help\n",
 ];
 
 pub(crate) fn check_no_args(

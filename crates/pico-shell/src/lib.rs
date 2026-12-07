@@ -8,6 +8,7 @@ pub mod io;
 pub mod jobs;
 mod lexer;
 pub mod parser;
+mod script;
 
 pub use ast::{
     AssignSpec, CommandSpec, Connector, ListItem, ParseError, ParsedLine, PipelineSpec, RedirOut,
@@ -316,7 +317,11 @@ mod tests {
                 pwm: DummyPwm,
                 adc: DummyAdc,
                 flash: DummyFlash,
-                console: DummyConsole,
+                console: DummyConsole {
+                    rx: std::collections::VecDeque::new(),
+                    read_pending: false,
+                    read_err: false,
+                },
                 entropy: DummyEntropy,
                 sys: DummySys,
                 net: DummyNet,
@@ -408,14 +413,33 @@ mod tests {
         }
     }
 
-    struct DummyConsole;
+    struct DummyConsole {
+        rx: std::collections::VecDeque<u8>,
+        read_pending: bool,
+        read_err: bool,
+    }
     impl ConsoleIo for DummyConsole {
         fn poll_read(
             &mut self,
-            _buf: &mut [u8],
+            buf: &mut [u8],
             _cx: &mut Context<'_>,
         ) -> Poll<Result<usize, HalError>> {
-            Poll::Ready(Ok(0))
+            if self.read_pending {
+                self.read_pending = false;
+                return Poll::Pending;
+            }
+            if self.read_err {
+                return Poll::Ready(Err(HalError::IoError));
+            }
+            let mut n = 0usize;
+            for dst in buf.iter_mut() {
+                let Some(b) = self.rx.pop_front() else {
+                    break;
+                };
+                *dst = b;
+                n += 1;
+            }
+            Poll::Ready(Ok(n))
         }
         fn poll_write(
             &mut self,
@@ -521,6 +545,7 @@ mod tests {
     struct VecSink {
         bytes: Vec<u8>,
         pending_once: bool,
+        fail_write: bool,
     }
 
     impl VecSink {
@@ -528,6 +553,7 @@ mod tests {
             Self {
                 bytes: Vec::new(),
                 pending_once: false,
+                fail_write: false,
             }
         }
         fn as_str(&self) -> &str {
@@ -544,6 +570,9 @@ mod tests {
             if self.pending_once {
                 self.pending_once = false;
                 return Poll::Pending;
+            }
+            if self.fail_write {
+                return Poll::Ready(Err(ShellError::Pipe(PipeError::BrokenPipe)));
             }
             self.bytes.extend_from_slice(data);
             Poll::Ready(Ok(data.len()))
@@ -1691,6 +1720,205 @@ mod tests {
             shell.poll(&factory, &mut vfs, None, &mut dev, &pipes, &mut sink, &mut cx),
             Ok(ShellPoll::Idle)
         );
+        assert_eq!(pipes.active_count(), 0);
+    }
+
+    #[test]
+    fn sh_script_runner_comments_vars_errors_overflow_and_cancel() {
+        let mut shell = Shell::<MockTask>::new();
+        let factory = MockFactory::new();
+        let mut vfs = Vfs::new(&[
+            "echo", "cat", "tee", "sleep", "true", "false", "kill", "jobs",
+        ]);
+        let mut hal = DummyHal::new();
+        let timers = TimerQueue::new();
+        let pipes = PipePool::new();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let write_tmp = |vfs: &mut Vfs, path: &str, data: &[u8]| {
+            let mut h = DummyHal::new();
+            let fh = vfs.open("/", path, OpenFlags::WriteTruncate, None).unwrap();
+            let mut dev = DevContext {
+                hal: &mut h,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let w = Waker::noop();
+            let mut local_cx = Context::from_waker(w);
+            let _ = vfs.poll_write(fh, data, None, &mut dev, &mut local_cx);
+            vfs.close(fh).unwrap();
+        };
+
+        // 1. Happy path: comments, blank lines, variable propagation, pipeline, bg job, unterminated last line
+        write_tmp(
+            &mut vfs,
+            "/tmp/ok.sh",
+            b"# leading comment\n\nVAR=world\necho hello $VAR\nsleep 20 &\necho tail_no_nl",
+        );
+        let (code, out) = run_shell_line(
+            &mut shell,
+            &factory,
+            &mut vfs,
+            &mut hal,
+            &timers,
+            &pipes,
+            "sh /tmp/ok.sh",
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(out, "hello world\ntail_no_nl\n");
+        assert_eq!(shell.env().get("VAR"), Some("world"));
+        assert_eq!(shell.jobs().active_count(), 1);
+        let _ = run_shell_line(
+            &mut shell, &factory, &mut vfs, &mut hal, &timers, &pipes, "kill 1",
+        );
+
+        // 2. Non-zero exit from failing command mid-script when later line exits 0 (had_error && last_status == 0)
+        // Plus parse error, runtime unknown cmd, nested sh rejected, and oversized > MAX_LINE_LEN line
+        let mut long_line = Vec::from(b"echo ".as_slice());
+        long_line.extend(core::iter::repeat_n(b'a', 300));
+        long_line.extend_from_slice(b"\nfalse\necho '\nnope_cmd\nsh /tmp/ok.sh\n");
+        // Final line succeeds cleanly (exit 0) -> overall script MUST still exit 1 due to had_error
+        long_line.extend_from_slice(b"sleep 2\necho after\n");
+        write_tmp(&mut vfs, "/tmp/err.sh", &long_line);
+        let (code, out) = run_shell_line(
+            &mut shell,
+            &factory,
+            &mut vfs,
+            &mut hal,
+            &timers,
+            &pipes,
+            "sh /tmp/err.sh",
+        )
+        .unwrap();
+        assert_eq!(code, 1);
+        assert!(out.contains("sh: line 1:"), "out={out}");
+        assert!(out.contains("sh: line 3:"), "out={out}");
+        assert!(out.contains("sh: line 4:"), "out={out}");
+        assert!(out.contains("sh: line 5:"), "out={out}");
+        assert!(out.contains("after\n"), "out={out}");
+
+        // 3. Final line itself fails with non-zero status (!last_status == 0)
+        write_tmp(&mut vfs, "/tmp/fail_last.sh", b"false\n");
+        let (code, _) = run_shell_line(
+            &mut shell,
+            &factory,
+            &mut vfs,
+            &mut hal,
+            &timers,
+            &pipes,
+            "sh /tmp/fail_last.sh",
+        )
+        .unwrap();
+        assert_eq!(code, 1);
+
+        // 4. `sh` invocation error cases & start_script while busy
+        for (bad_cmd, expected_err) in [
+            ("sh", ShellError::Vfs(pico_vfs::VfsError::InvalidInput)),
+            ("sh -c", ShellError::Vfs(pico_vfs::VfsError::InvalidInput)),
+            (
+                "sh /tmp/a /tmp/b",
+                ShellError::Vfs(pico_vfs::VfsError::InvalidInput),
+            ),
+            (
+                "sh /tmp/ok.sh | cat",
+                ShellError::Vfs(pico_vfs::VfsError::InvalidInput),
+            ),
+            (
+                "sh /tmp/ok.sh &",
+                ShellError::Vfs(pico_vfs::VfsError::InvalidInput),
+            ),
+            (
+                "echo $(sh /tmp/ok.sh)",
+                ShellError::Vfs(pico_vfs::VfsError::InvalidInput),
+            ),
+            (
+                "sh /tmp/missing.sh",
+                ShellError::Vfs(pico_vfs::VfsError::NotFound),
+            ),
+        ] {
+            assert_eq!(
+                run_shell_line(&mut shell, &factory, &mut vfs, &mut hal, &timers, &pipes, bad_cmd),
+                Err(expected_err),
+                "cmd={bad_cmd}"
+            );
+        }
+
+        // 5. Console-backed script: missing start_script, read Pending, Ctrl-C cancel mid-script, read Err, and diag Pending/Err
+        assert_eq!(
+            shell.start_script("/tmp/missing.sh", &mut vfs, None, hal.flash_mut()),
+            Err(ShellError::Vfs(pico_vfs::VfsError::NotFound))
+        );
+        hal.console.read_pending = true;
+        hal.console.rx.extend(b"sleep 5\n");
+        shell
+            .start_script("/dev/console/usb0", &mut vfs, None, hal.flash_mut())
+            .unwrap();
+        assert_eq!(
+            shell.start_script("/tmp/ok.sh", &mut vfs, None, hal.flash_mut()),
+            Err(ShellError::JobTableFull)
+        );
+        let mut csink = VecSink::new();
+        for _ in 0..4 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &factory, &mut vfs, None, &mut dev, &pipes, &mut csink, &mut cx,
+            );
+        }
+        assert!(shell.is_script_running());
+        assert!(shell.handle_ctrl_c::<DummyHal>(&mut vfs, &pipes, &timers));
+        assert!(!shell.is_script_running());
+
+        hal.console.read_err = true;
+        shell
+            .start_script("/dev/console/usb0", &mut vfs, None, hal.flash_mut())
+            .unwrap();
+        let mut dev = DevContext {
+            hal: &mut hal,
+            timers: &timers,
+            jobs_text: "",
+        };
+        assert_eq!(
+            shell.poll(&factory, &mut vfs, None, &mut dev, &pipes, &mut csink, &mut cx),
+            Err(ShellError::Vfs(pico_vfs::VfsError::IoError))
+        );
+        hal.console.read_err = false;
+
+        // Diagnostic output Pending then BrokenPipe while draining script error line
+        write_tmp(&mut vfs, "/tmp/diag.sh", b"unknown_bad\necho x\n");
+        let mut dsink = VecSink::new();
+        dsink.pending_once = true;
+        shell
+            .start_script("/tmp/diag.sh", &mut vfs, None, hal.flash_mut())
+            .unwrap();
+        {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            assert_eq!(
+                shell.poll(&factory, &mut vfs, None, &mut dev, &pipes, &mut dsink, &mut cx),
+                Ok(ShellPoll::Pending)
+            );
+        }
+        dsink.fail_write = true;
+        {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            assert_eq!(
+                shell.poll(&factory, &mut vfs, None, &mut dev, &pipes, &mut dsink, &mut cx),
+                Err(ShellError::Pipe(PipeError::BrokenPipe))
+            );
+        }
         assert_eq!(pipes.active_count(), 0);
     }
 }
