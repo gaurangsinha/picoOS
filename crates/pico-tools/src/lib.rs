@@ -2,9 +2,12 @@
 #![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
 
 mod common;
+mod embed_tools;
 mod fs_tools;
+mod line_io;
 mod stream_tools;
 mod sys_tools;
+mod text_tools;
 
 use core::task::{Context, Poll};
 
@@ -14,6 +17,10 @@ use pico_shell::{CommandFactory, ExecEnv, ExpandedCommand, ShellError, StageIo, 
 use pico_vfs::Vfs;
 
 use common::fail_msg;
+use embed_tools::{
+    build_changed, build_cmp, build_debounce, build_toggle, build_watch, ChangedTask, CmpTask,
+    DebounceTask, ToggleTask, WatchTask,
+};
 use fs_tools::{build_cp, build_ls, build_simple_fs, CpTask, LsTask, SimpleFsOp, SimpleFsTask};
 use stream_tools::{
     build_cat, build_echo, build_head, build_tail, build_tee, CatTask, EchoTask, HeadTask,
@@ -23,11 +30,13 @@ use sys_tools::{
     build_free, build_help, build_jobs, build_kill, build_reboot, build_sleep, build_uptime,
     HelpTask, JobsTask, KillTask, SleepTask, SysTask,
 };
+use text_tools::{build_cut, build_grep, build_tr, build_wc, CutTask, GrepTask, TrTask, WcTask};
 
-/// Sorted list of all 17 built-in UNIX tools registered in `/bin`.
+/// Sorted list of all 26 built-in UNIX tools registered in `/bin`.
 pub const TOOL_NAMES: &[&str] = &[
-    "cat", "cp", "echo", "free", "head", "help", "jobs", "kill", "ls", "mkdir", "reboot", "rm",
-    "sleep", "stat", "tail", "tee", "uptime",
+    "cat", "changed", "cmp", "cp", "cut", "debounce", "echo", "free", "grep", "head", "help",
+    "jobs", "kill", "ls", "mkdir", "reboot", "rm", "sleep", "stat", "tail", "tee", "toggle", "tr",
+    "uptime", "watch", "wc",
 ];
 
 /// Concrete compact task state machine for any built-in `pico-tools` command.
@@ -40,6 +49,15 @@ enum ToolKind {
     Tee(TeeTask),
     Head(HeadTask),
     Tail(TailTask),
+    Grep(GrepTask),
+    Cut(CutTask),
+    Tr(TrTask),
+    Wc(WcTask),
+    Cmp(CmpTask),
+    Changed(ChangedTask),
+    Debounce(DebounceTask),
+    Toggle(ToggleTask),
+    Watch(WatchTask),
     Ls(LsTask),
     Cp(CpTask),
     SimpleFs(SimpleFsTask),
@@ -74,6 +92,15 @@ impl<H: HalBundle> StageTask<H> for ToolTask {
             ToolKind::Tee(t) => t.poll_step(io, env, cx),
             ToolKind::Head(t) => t.poll_step(io, env, cx),
             ToolKind::Tail(t) => t.poll_step(io, env, cx),
+            ToolKind::Grep(t) => t.poll_step(io, env, cx),
+            ToolKind::Cut(t) => t.poll_step(io, env, cx),
+            ToolKind::Tr(t) => t.poll_step(io, env, cx),
+            ToolKind::Wc(t) => t.poll_step(io, env, cx),
+            ToolKind::Cmp(t) => t.poll_step(io, env, cx),
+            ToolKind::Changed(t) => t.poll_step(io, env, cx),
+            ToolKind::Debounce(t) => t.poll_step(io, env, cx),
+            ToolKind::Toggle(t) => t.poll_step(io, env, cx),
+            ToolKind::Watch(t) => t.poll_step(io, env, cx),
             ToolKind::Ls(t) => t.poll_step(io, env, cx),
             ToolKind::Cp(t) => t.poll_step(io, env, cx),
             ToolKind::SimpleFs(t) => t.poll_step(io, env, cx),
@@ -91,10 +118,19 @@ impl<H: HalBundle> StageTask<H> for ToolTask {
             ToolKind::Tee(t) => t.on_cancel(vfs),
             ToolKind::Head(t) => t.on_cancel(vfs),
             ToolKind::Tail(t) => t.on_cancel(vfs),
+            ToolKind::Grep(t) => t.on_cancel(vfs),
+            ToolKind::Cut(t) => t.on_cancel(vfs),
+            ToolKind::Wc(t) => t.on_cancel(vfs),
+            ToolKind::Toggle(t) => t.on_cancel(vfs),
+            ToolKind::Debounce(t) => t.on_cancel(timers),
+            ToolKind::Watch(t) => t.on_cancel(vfs, timers),
             ToolKind::Cp(t) => t.on_cancel(vfs),
             ToolKind::Sleep(t) => t.on_cancel(timers),
             ToolKind::Fail(_)
             | ToolKind::Echo(_)
+            | ToolKind::Tr(_)
+            | ToolKind::Cmp(_)
+            | ToolKind::Changed(_)
             | ToolKind::Ls(_)
             | ToolKind::SimpleFs(_)
             | ToolKind::Jobs(_)
@@ -122,6 +158,15 @@ impl<H: HalBundle> CommandFactory<H> for BuiltinFactory {
             "tee" => wrap_build(build_tee(cmd), ToolKind::Tee),
             "head" => wrap_build(build_head(cmd), ToolKind::Head),
             "tail" => wrap_build(build_tail(cmd), ToolKind::Tail),
+            "grep" => wrap_build(build_grep(cmd), ToolKind::Grep),
+            "cut" => wrap_build(build_cut(cmd), ToolKind::Cut),
+            "tr" => wrap_build(build_tr(cmd), ToolKind::Tr),
+            "wc" => wrap_build(build_wc(cmd), ToolKind::Wc),
+            "cmp" => wrap_build(build_cmp(cmd), ToolKind::Cmp),
+            "changed" => wrap_build(build_changed(cmd), ToolKind::Changed),
+            "debounce" => wrap_build(build_debounce(cmd), ToolKind::Debounce),
+            "toggle" => wrap_build(build_toggle(cmd), ToolKind::Toggle),
+            "watch" => wrap_build(build_watch(cmd), ToolKind::Watch),
             "ls" => wrap_build(build_ls(cmd), ToolKind::Ls),
             "cp" => wrap_build(build_cp(cmd), ToolKind::Cp),
             "mkdir" => wrap_build(
@@ -189,6 +234,7 @@ mod tests {
         wl0: GpioLevel,
         p22_mode: GpioMode,
         p22_level: GpioLevel,
+        edges15: std::collections::VecDeque<GpioEdge>,
     }
     impl GpioBank for MockGpio {
         fn set_mode(&mut self, pin: GpioPin, mode: GpioMode) -> Result<(), HalError> {
@@ -221,9 +267,14 @@ mod tests {
         }
         fn poll_edge(
             &mut self,
-            _pin: GpioPin,
+            pin: GpioPin,
             _cx: &mut Context<'_>,
         ) -> Poll<Result<GpioEdge, HalError>> {
+            if pin == GpioPin::User(15) {
+                if let Some(edge) = self.edges15.pop_front() {
+                    return Poll::Ready(Ok(edge));
+                }
+            }
             Poll::Pending
         }
     }
@@ -307,6 +358,7 @@ mod tests {
         read_err: bool,
         read_byte: Option<u8>,
         write_pending: bool,
+        write_one_byte: bool,
         write_err: bool,
     }
     impl ConsoleIo for MockConsole {
@@ -337,6 +389,9 @@ mod tests {
             }
             if self.write_err {
                 return Poll::Ready(Err(HalError::IoError));
+            }
+            if self.write_one_byte {
+                return Poll::Ready(Ok(d.len().min(1)));
             }
             Poll::Ready(Ok(d.len()))
         }
@@ -412,6 +467,7 @@ mod tests {
                     wl0: GpioLevel::Low,
                     p22_mode: GpioMode::Input,
                     p22_level: GpioLevel::Low,
+                    edges15: std::collections::VecDeque::new(),
                 },
                 pwm: MockPwm,
                 adc: MockAdc,
@@ -421,6 +477,7 @@ mod tests {
                     read_err: false,
                     read_byte: None,
                     write_pending: false,
+                    write_one_byte: false,
                     write_err: false,
                 },
                 entropy: MockEntropy,
@@ -590,7 +647,7 @@ mod tests {
     #[test]
     fn task_size_and_stream_tools_cover_positive_edge_bad_flag_and_missing() {
         assert!(core::mem::size_of::<ToolTask>() <= 320);
-        assert_eq!(TOOL_NAMES.len(), 17);
+        assert_eq!(TOOL_NAMES.len(), 26);
 
         let mut shell = Shell::<ToolTask>::new();
         let mut vfs = Vfs::new(TOOL_NAMES);
@@ -2113,6 +2170,1510 @@ mod tests {
                 1
             );
             hal.console.read_err = false;
+        }
+
+        assert_eq!(pipes.active_count(), 0);
+    }
+
+    fn write_vfs_file(vfs: &mut Vfs, path: &str, data: &[u8]) {
+        let fh = vfs
+            .open("/", path, pico_vfs::OpenFlags::WriteTruncate, None)
+            .unwrap();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut hal = MockHal::new();
+        let timers = TimerQueue::new();
+        let mut dev = DevContext {
+            hal: &mut hal,
+            timers: &timers,
+            jobs_text: "",
+        };
+        let mut off = 0usize;
+        while off < data.len() {
+            let n = match vfs.poll_write(fh, &data[off..], None, &mut dev, &mut cx) {
+                Poll::Ready(Ok(n)) => n,
+                _ => 0,
+            };
+            assert!(n > 0);
+            off += n;
+        }
+        vfs.close(fh).unwrap();
+    }
+
+    #[test]
+    fn text_tools_cover_grep_cut_tr_wc_edges_errors_and_cancel() {
+        let mut shell = Shell::<ToolTask>::new();
+        let mut vfs = Vfs::new(TOOL_NAMES);
+        let mut hal = MockHal::new();
+        let timers = TimerQueue::new();
+        let pipes = PipePool::new();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        write_vfs_file(&mut vfs, "/tmp/gdata", b"rising\nfalling\nsteady\n\n");
+        write_vfs_file(&mut vfs, "/tmp/tabs", b"k1\tv1\tkx\nplain\nshort\tonly\n");
+        write_vfs_file(&mut vfs, "/tmp/wdata", b"hello world\nfoo");
+        write_vfs_file(&mut vfs, "/tmp/empty", b"");
+        let mut long_line = "x".repeat(85);
+        long_line.push_str("\nnext\n");
+        write_vfs_file(&mut vfs, "/tmp/longln", long_line.as_bytes());
+
+        // grep positive, -v invert, empty pattern, nomatch -> exit 1, unterminated EOF, empty EOF, long line
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "grep rising /tmp/gdata"
+            )
+            .unwrap(),
+            (0, String::from("rising\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "grep -v ing /tmp/gdata"
+            )
+            .unwrap(),
+            (0, String::from("steady\n\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "grep '' /tmp/empty"
+            )
+            .unwrap(),
+            (1, String::new())
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo -n hello | grep ''"
+            )
+            .unwrap(),
+            (0, String::from("hello"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "grep next /tmp/longln"
+            )
+            .unwrap(),
+            (0, String::from("next\n"))
+        );
+
+        // grep errors & file/stdin Pending/BrokenPipe/Ctrl-C
+        let big_pat = "p".repeat(50);
+        shell.env_mut().set("BIGP", &big_pat).unwrap();
+        for bad in [
+            "grep",
+            "grep -x a",
+            "grep a b c",
+            "grep a -x",
+            "grep $BIGP",
+            "grep a /tmp/no_such",
+        ] {
+            assert_eq!(
+                run_cmd(&mut shell, &mut vfs, &mut hal, &timers, &pipes, bad)
+                    .unwrap()
+                    .0,
+                1
+            );
+        }
+        hal.console.read_pending = true;
+        hal.console.read_byte = Some(b'a');
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "grep a /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        hal.console.read_err = true;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "grep a /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        hal.console.read_err = false;
+
+        let mut sink_p = CaptureOut::new();
+        sink_p.pending_once = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "grep rising /tmp/gdata",
+                &mut sink_p
+            )
+            .unwrap(),
+            0
+        );
+        let mut fail_sink = CaptureOut::new();
+        fail_sink.fail_write = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "grep rising /tmp/gdata",
+                &mut fail_sink
+            )
+            .unwrap(),
+            1
+        );
+
+        // cut: default tab, -d , -f, missing delim passthrough, missing field empty, file & stdin
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cut -f 2 /tmp/tabs"
+            )
+            .unwrap(),
+            (0, String::from("v1\nplain\nonly\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo a,b,c | cut -d , -f 1"
+            )
+            .unwrap(),
+            (0, String::from("a\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo a,b | cut -d , -f 5"
+            )
+            .unwrap(),
+            (0, String::from("\n"))
+        );
+        sink_p.pending_once = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo a,b | cut -d , -f 2",
+                &mut sink_p
+            )
+            .unwrap(),
+            0
+        );
+        fail_sink.fail_write = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cut -f 1 /tmp/tabs",
+                &mut fail_sink
+            )
+            .unwrap(),
+            1
+        );
+        hal.console.read_err = true;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cut -f 1 < /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        hal.console.read_err = false;
+        for bad in [
+            "cut",
+            "cut -d",
+            "cut -d '' -f 1",
+            "cut -d ab -f 1",
+            "cut -f",
+            "cut -f 0",
+            "cut -f abc",
+            "cut -x",
+            "cut -f 1 a b",
+            "cut -f 1 /tmp/no_such",
+        ] {
+            assert_eq!(
+                run_cmd(&mut shell, &mut vfs, &mut hal, &timers, &pipes, bad)
+                    .unwrap()
+                    .0,
+                1
+            );
+        }
+
+        // tr: translate ranges, clamp shorter set2, trailing dash, delete -d, errors, Pending/BrokenPipe
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo hello_Z | tr a-z A-Z"
+            )
+            .unwrap(),
+            (0, String::from("HELLO_Z\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo abc- | tr abc X"
+            )
+            .unwrap(),
+            (0, String::from("XXX-\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo a-b | tr a- XY"
+            )
+            .unwrap(),
+            (0, String::from("XYb\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo 1a2b3 | tr -d a-z"
+            )
+            .unwrap(),
+            (0, String::from("123\n"))
+        );
+        for bad in [
+            "tr -x a",
+            "tr a",
+            "tr a b c",
+            "tr -d a b",
+            "tr '' a",
+            "tr z-a A-Z",
+            "tr 0-z a",
+        ] {
+            assert_eq!(
+                run_cmd(&mut shell, &mut vfs, &mut hal, &timers, &pipes, bad)
+                    .unwrap()
+                    .0,
+                1
+            );
+        }
+        hal.console.read_pending = true;
+        hal.console.read_byte = Some(b'a');
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "tr a b < /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        hal.console.read_err = true;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "tr a b < /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        hal.console.read_err = false;
+        sink_p.pending_once = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo ab | tr a-z A-Z",
+                &mut sink_p
+            )
+            .unwrap(),
+            0
+        );
+        fail_sink.fail_write = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo ab | tr a-z A-Z",
+                &mut fail_sink
+            )
+            .unwrap(),
+            1
+        );
+
+        // wc: default all 3, individual -l/-w/-c, stdin, empty, Pending/Err, cancel
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "wc /tmp/wdata"
+            )
+            .unwrap(),
+            (0, String::from("1 3 15\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "wc -l -c /tmp/wdata"
+            )
+            .unwrap(),
+            (0, String::from("1 15\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo one two | wc -w"
+            )
+            .unwrap(),
+            (0, String::from("2\n"))
+        );
+        hal.console.read_pending = true;
+        hal.console.read_byte = Some(b'w');
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "wc /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        hal.console.read_err = true;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "wc /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        hal.console.read_err = false;
+        for bad in ["wc -", "wc -x", "wc a b", "wc /tmp/no_such"] {
+            assert_eq!(
+                run_cmd(&mut shell, &mut vfs, &mut hal, &timers, &pipes, bad)
+                    .unwrap()
+                    .0,
+                1
+            );
+        }
+
+        // Ctrl-C cancelling open file handles AND unpolled Open states on grep, cut, wc
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "wc -c /tmp/wdata"
+            )
+            .unwrap(),
+            (0, String::from("15\n"))
+        );
+        let lp65 = "a".repeat(65);
+        shell.env_mut().set("LP65", &lp65).unwrap();
+        for long_bad in [
+            "grep a /$LP65$LP65",
+            "cut -f 1 /$LP65$LP65",
+            "wc /$LP65$LP65",
+            "tr $LP65 b",
+            "tr a ''",
+        ] {
+            assert_eq!(
+                run_cmd(&mut shell, &mut vfs, &mut hal, &timers, &pipes, long_bad)
+                    .unwrap()
+                    .0,
+                1
+            );
+        }
+
+        for cancel_cmd in [
+            "grep rising /dev/gpio/15/edge",
+            "cut -f 1 /dev/gpio/15/edge",
+            "wc /dev/gpio/15/edge",
+            "grep rising /tmp/gdata | echo $(sleep 1s)",
+            "cut -f 1 /tmp/tabs | echo $(sleep 1s)",
+            "wc /tmp/wdata | echo $(sleep 1s)",
+        ] {
+            shell.start_line(cancel_cmd).unwrap();
+            let mut csink = CaptureOut::new();
+            for _ in 0..2 {
+                let mut dev = DevContext {
+                    hal: &mut hal,
+                    timers: &timers,
+                    jobs_text: "",
+                };
+                let _ = shell.poll(
+                    &BuiltinFactory,
+                    &mut vfs,
+                    None,
+                    &mut dev,
+                    &pipes,
+                    &mut csink,
+                    &mut cx,
+                );
+            }
+            assert!(shell.handle_ctrl_c::<MockHal>(&mut vfs, &pipes, &timers));
+        }
+
+        assert_eq!(pipes.active_count(), 0);
+    }
+
+    #[test]
+    fn embedded_stream_tools_cover_cmp_changed_debounce_toggle_and_watch() {
+        let mut shell = Shell::<ToolTask>::new();
+        let mut vfs = Vfs::new(TOOL_NAMES);
+        let mut hal = MockHal::new();
+        let timers = TimerQueue::new();
+        let pipes = PipePool::new();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // cmp direct & stream modes + signed & overflow coverage
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cmp 10 -gt 5"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cmp -5 -lt 0"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cmp +7 -eq 7"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cmp 7 -ne 8"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cmp 5 -gt 10"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        write_vfs_file(&mut vfs, "/tmp/nums", b"5\n15\n25\n");
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cat /tmp/nums | cmp -gt 10"
+            )
+            .unwrap(),
+            (0, String::from("15\n25\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo 3 | cmp -gt 10"
+            )
+            .unwrap(),
+            (1, String::new())
+        );
+        for bad in [
+            "cmp",
+            "cmp -bad 5",
+            "cmp -gt -",
+            "cmp -gt 99999999999999999999",
+            "cmp 1 -bad 2",
+            "cmp 9223372036854775808 -eq 0",
+            "cmp -9223372036854775809 -eq 0",
+            "cmp 1 -eq abc",
+            "cmp 1 -eq 2 3",
+            "echo abc | cmp -gt 1",
+        ] {
+            assert_eq!(
+                run_cmd(&mut shell, &mut vfs, &mut hal, &timers, &pipes, bad)
+                    .unwrap()
+                    .0,
+                1
+            );
+        }
+        let mut sink_p = CaptureOut::new();
+        sink_p.pending_once = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo 20 | cmp -gt 10",
+                &mut sink_p
+            )
+            .unwrap(),
+            0
+        );
+        let mut fail_sink = CaptureOut::new();
+        fail_sink.fail_write = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo 20 | cmp -gt 10",
+                &mut fail_sink
+            )
+            .unwrap(),
+            1
+        );
+        hal.console.read_err = true;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cmp -gt 1 < /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        hal.console.read_err = false;
+
+        // changed: suppresses consecutive duplicates
+        write_vfs_file(&mut vfs, "/tmp/chg", b"1\n1\n0\n0\n0\n1\n");
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cat /tmp/chg | changed"
+            )
+            .unwrap(),
+            (0, String::from("1\n0\n1\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "changed extra"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        sink_p.pending_once = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo x | changed",
+                &mut sink_p
+            )
+            .unwrap(),
+            0
+        );
+        fail_sink.fail_write = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo x | changed",
+                &mut fail_sink
+            )
+            .unwrap(),
+            1
+        );
+        hal.console.read_err = true;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "changed < /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        hal.console.read_err = false;
+
+        // toggle: standalone, >= 8B target file, and error paths
+        write_vfs_file(&mut vfs, "/tmp/t3", b"a\nb\nc\n");
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cat /tmp/t3 | toggle"
+            )
+            .unwrap(),
+            (0, String::from("1\n0\n1\n"))
+        );
+        write_vfs_file(&mut vfs, "/tmp/t8", b"1111111111");
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo a | toggle /tmp/t8"
+            )
+            .unwrap(),
+            (0, String::from("1\n"))
+        );
+        for bad in [
+            "toggle -x",
+            "toggle a b",
+            "echo x | toggle /tmp/no_such",
+            "echo x | toggle /dev/sys/mem",
+        ] {
+            assert_eq!(
+                run_cmd(&mut shell, &mut vfs, &mut hal, &timers, &pipes, bad)
+                    .unwrap()
+                    .0,
+                1
+            );
+        }
+        hal.console.read_err = true;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo x | toggle /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "toggle < /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        hal.console.read_err = false;
+        hal.console.write_pending = true;
+        shell
+            .start_line("echo x | toggle /dev/console/usb0")
+            .unwrap();
+        let mut tsink = CaptureOut::new();
+        for _ in 0..8 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut tsink,
+                &mut cx,
+            );
+            if !hal.console.write_pending {
+                break;
+            }
+        }
+        hal.console.write_err = true;
+        for _ in 0..4 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            if let Ok(ShellPoll::Completed(_)) = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut tsink,
+                &mut cx,
+            ) {
+                break;
+            }
+        }
+        hal.console.write_pending = false;
+        hal.console.write_err = false;
+        sink_p.pending_once = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo x | toggle",
+                &mut sink_p
+            )
+            .unwrap(),
+            0
+        );
+        fail_sink.fail_write = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo x | toggle",
+                &mut fail_sink
+            )
+            .unwrap(),
+            1
+        );
+
+        // Cancel toggle while reading / writing target handle
+        hal.console.read_pending = true;
+        shell
+            .start_line("echo x | toggle /dev/console/usb0")
+            .unwrap();
+        let mut empty_sink = CaptureOut::new();
+        for _ in 0..8 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut empty_sink,
+                &mut cx,
+            );
+            if !hal.console.read_pending {
+                break;
+            }
+        }
+        assert!(shell.handle_ctrl_c::<MockHal>(&mut vfs, &pipes, &timers));
+        hal.console.read_pending = false;
+        hal.console.write_pending = true;
+        shell
+            .start_line("echo x | toggle /dev/console/usb0")
+            .unwrap();
+        for _ in 0..8 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut empty_sink,
+                &mut cx,
+            );
+            if !hal.console.write_pending {
+                break;
+            }
+        }
+        assert!(shell.handle_ctrl_c::<MockHal>(&mut vfs, &pipes, &timers));
+        hal.console.write_pending = false;
+
+        // debounce finite burst EOF + empty EOF + errors + BrokenPipe + Pending
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "cat /tmp/t3 | debounce 50ms"
+            )
+            .unwrap(),
+            (0, String::from("c\n"))
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo -n '' | debounce 50"
+            )
+            .unwrap(),
+            (0, String::new())
+        );
+        for bad in [
+            "debounce",
+            "debounce -v",
+            "debounce 50 extra",
+            "debounce 0",
+            "debounce bad",
+            "debounce 18446744073709551615",
+        ] {
+            assert_eq!(
+                run_cmd(&mut shell, &mut vfs, &mut hal, &timers, &pipes, bad)
+                    .unwrap()
+                    .0,
+                1
+            );
+        }
+        sink_p.pending_once = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo e | debounce 50",
+                &mut sink_p
+            )
+            .unwrap(),
+            0
+        );
+        fail_sink.fail_write = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo e | debounce 50",
+                &mut fail_sink
+            )
+            .unwrap(),
+            1
+        );
+        hal.console.read_err = true;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "debounce 50 < /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        hal.console.read_err = false;
+
+        // Deterministic executor-time pipeline:
+        // cat /dev/gpio/15/edge | grep rising | debounce 50 | toggle /dev/gpio/22/val | tee /dev/gpio/wl0/val
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo out > /dev/gpio/22/mode && echo 0 > /dev/gpio/22/val"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        hal.clock.us.set(0);
+        shell
+            .start_line(
+                "cat /dev/gpio/15/edge | grep rising | debounce 50 | toggle /dev/gpio/22/val | tee /dev/gpio/wl0/val",
+            )
+            .unwrap();
+        let mut pipe_out = CaptureOut::new();
+
+        // Bounce 1 at t = 0ms
+        hal.gpio.edges15.push_back(GpioEdge::Rising);
+        hal.gpio.edges15.push_back(GpioEdge::Falling);
+        for _ in 0..8 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut pipe_out,
+                &mut cx,
+            );
+        }
+        assert_eq!(hal.gpio.p22_level, GpioLevel::Low);
+
+        // Bounce 2 at t = 10ms, bounce 3 at t = 20ms
+        hal.clock.us.set(10_000);
+        hal.gpio.edges15.push_back(GpioEdge::Rising);
+        for _ in 0..8 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut pipe_out,
+                &mut cx,
+            );
+        }
+        hal.clock.us.set(20_000);
+        hal.gpio.edges15.push_back(GpioEdge::Rising);
+        for _ in 0..8 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut pipe_out,
+                &mut cx,
+            );
+        }
+        assert_eq!(hal.gpio.p22_level, GpioLevel::Low);
+
+        // Spurious wake at t = 40ms (< 70ms deadline) must NOT fire early
+        hal.clock.us.set(40_000);
+        let mut dev = DevContext {
+            hal: &mut hal,
+            timers: &timers,
+            jobs_text: "",
+        };
+        let _ = shell.poll(
+            &BuiltinFactory,
+            &mut vfs,
+            None,
+            &mut dev,
+            &pipes,
+            &mut pipe_out,
+            &mut cx,
+        );
+        assert_eq!(hal.gpio.p22_level, GpioLevel::Low);
+
+        // Advance to t = 70ms -> timer fires -> ONE toggle from Low -> High + wl0 = High
+        hal.clock.us.set(70_000);
+        assert_eq!(timers.fire_expired(70_000).0, 1);
+        for _ in 0..8 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut pipe_out,
+                &mut cx,
+            );
+        }
+        assert_eq!(hal.gpio.p22_level, GpioLevel::High);
+        assert_eq!(hal.gpio.wl0, GpioLevel::High);
+        assert_eq!(pipe_out.str(), "1\n");
+
+        // Second clean press at t = 200ms -> fires at 250ms -> flips High -> Low
+        hal.clock.us.set(200_000);
+        hal.gpio.edges15.push_back(GpioEdge::Rising);
+        for _ in 0..8 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut pipe_out,
+                &mut cx,
+            );
+        }
+        hal.clock.us.set(250_000);
+        assert_eq!(timers.fire_expired(250_000).0, 1);
+        for _ in 0..8 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut pipe_out,
+                &mut cx,
+            );
+        }
+        assert_eq!(hal.gpio.p22_level, GpioLevel::Low);
+        assert_eq!(pipe_out.str(), "1\n0\n");
+
+        // Arm another bounce then Ctrl-C -> cleanly cancels debounce timer
+        hal.clock.us.set(300_000);
+        hal.gpio.edges15.push_back(GpioEdge::Rising);
+        for _ in 0..6 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut pipe_out,
+                &mut cx,
+            );
+        }
+        assert!(shell.handle_ctrl_c::<MockHal>(&mut vfs, &pipes, &timers));
+        assert_eq!(timers.active_count(), 0);
+
+        // watch: deterministic ticks for cat, echo, echo -n, ls, jobs, uptime + Ctrl-C + BrokenPipe + errors
+        write_vfs_file(&mut vfs, "/tmp/wcat", b"ok\n");
+        for (watch_cmd, expected_sub) in [
+            ("watch 50 echo a b", "a b\na b\n"),
+            ("watch 50 echo -n p", "pp"),
+            ("watch 50 cat /tmp/wcat", "ok\nok\n"),
+            ("watch 50 ls /tmp/wcat", "wcat\nwcat\n"),
+            (
+                "watch 50 jobs",
+                "[1] fg watch 50 jobs\n[1] fg watch 50 jobs\n",
+            ),
+            ("watch 50 uptime", "up 0ms\nup 50ms\n"),
+        ] {
+            hal.clock.us.set(0);
+            shell.start_line(watch_cmd).unwrap();
+            let mut wout = CaptureOut::new();
+            for _ in 0..4 {
+                let mut dev = DevContext {
+                    hal: &mut hal,
+                    timers: &timers,
+                    jobs_text: "",
+                };
+                let _ = shell.poll(
+                    &BuiltinFactory,
+                    &mut vfs,
+                    None,
+                    &mut dev,
+                    &pipes,
+                    &mut wout,
+                    &mut cx,
+                );
+            }
+            hal.clock.us.set(10_000);
+            {
+                let mut dev = DevContext {
+                    hal: &mut hal,
+                    timers: &timers,
+                    jobs_text: "",
+                };
+                let _ = shell.poll(
+                    &BuiltinFactory,
+                    &mut vfs,
+                    None,
+                    &mut dev,
+                    &pipes,
+                    &mut wout,
+                    &mut cx,
+                );
+            }
+            hal.clock.us.set(50_000);
+            assert_eq!(timers.fire_expired(50_000).0, 1);
+            for _ in 0..4 {
+                let mut dev = DevContext {
+                    hal: &mut hal,
+                    timers: &timers,
+                    jobs_text: "",
+                };
+                let _ = shell.poll(
+                    &BuiltinFactory,
+                    &mut vfs,
+                    None,
+                    &mut dev,
+                    &pipes,
+                    &mut wout,
+                    &mut cx,
+                );
+            }
+            assert_eq!(wout.str(), expected_sub);
+            assert!(shell.handle_ctrl_c::<MockHal>(&mut vfs, &pipes, &timers));
+            assert_eq!(timers.active_count(), 0);
+        }
+
+        // watch BrokenPipe & missing file & console Pending/Err/Ctrl-C
+        fail_sink.fail_write = true;
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "watch 50 echo x",
+                &mut fail_sink
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            run_cmd_with_sink(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "watch 50 cat /tmp/wcat",
+                &mut fail_sink
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "watch 50 cat /tmp/no_such"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        hal.console.read_pending = true;
+        shell.start_line("watch 50 cat /dev/console/usb0").unwrap();
+        let mut wsink = CaptureOut::new();
+        for _ in 0..8 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut wsink,
+                &mut cx,
+            );
+            if !hal.console.read_pending {
+                break;
+            }
+        }
+        assert!(shell.handle_ctrl_c::<MockHal>(&mut vfs, &pipes, &timers));
+        hal.console.read_pending = false;
+        hal.console.read_err = true;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "watch 50 cat /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        hal.console.read_err = false;
+        sink_p.pending_once = true;
+        hal.clock.us.set(0);
+        shell.start_line("watch 50 cat /tmp/wcat").unwrap();
+        for _ in 0..6 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut sink_p,
+                &mut cx,
+            );
+        }
+        assert!(shell.handle_ctrl_c::<MockHal>(&mut vfs, &pipes, &timers));
+
+        let big_echo = "e".repeat(80);
+        shell.env_mut().set("E80", &big_echo).unwrap();
+        let lp65 = "a".repeat(65);
+        shell.env_mut().set("LP65", &lp65).unwrap();
+        hal.console.write_one_byte = true;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "echo x | toggle /dev/console/usb0"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        hal.console.write_one_byte = false;
+        for pending_cmd in [
+            "cmp -gt 1 < /dev/console/usb0",
+            "changed < /dev/console/usb0",
+        ] {
+            hal.console.read_pending = true;
+            hal.console.read_byte = Some(b'5');
+            assert_eq!(
+                run_cmd(&mut shell, &mut vfs, &mut hal, &timers, &pipes, pending_cmd)
+                    .unwrap()
+                    .0,
+                0
+            );
+        }
+        sink_p.pending_once = true;
+        hal.clock.us.set(0);
+        shell.start_line("watch 50 uptime").unwrap();
+        for _ in 0..3 {
+            let mut dev = DevContext {
+                hal: &mut hal,
+                timers: &timers,
+                jobs_text: "",
+            };
+            let _ = shell.poll(
+                &BuiltinFactory,
+                &mut vfs,
+                None,
+                &mut dev,
+                &pipes,
+                &mut sink_p,
+                &mut cx,
+            );
+        }
+        assert!(shell.handle_ctrl_c::<MockHal>(&mut vfs, &pipes, &timers));
+        for bad in [
+            "toggle /$LP65$LP65",
+            "watch",
+            "watch -v echo x",
+            "watch 0 echo x",
+            "watch 50",
+            "watch 50 cat",
+            "watch 50 cat -x",
+            "watch 50 cat a b",
+            "watch 50 cat /$LP65$LP65",
+            "watch 50 ls -x",
+            "watch 50 ls a b",
+            "watch 50 jobs extra",
+            "watch 50 uptime extra",
+            "watch 50 echo $E80$E80",
+            "watch 50 echo $E80$E80 a",
+            "watch 50 echo $E80 $E80",
+            "watch 50 unknown",
+        ] {
+            assert_eq!(
+                run_cmd(&mut shell, &mut vfs, &mut hal, &timers, &pipes, bad)
+                    .unwrap()
+                    .0,
+                1
+            );
         }
 
         assert_eq!(pipes.active_count(), 0);

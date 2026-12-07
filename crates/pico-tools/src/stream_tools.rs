@@ -664,7 +664,7 @@ fn parse_head_tail_args<'a>(
     Ok((lines, file_arg))
 }
 
-fn read_source_or_stdin<H: HalBundle>(
+pub(crate) fn read_source_or_stdin<H: HalBundle>(
     fh: Option<FileHandle>,
     io: &mut StageIo,
     env: &mut ExecEnv<'_, '_, '_, H>,
@@ -680,7 +680,7 @@ fn read_source_or_stdin<H: HalBundle>(
     }
 }
 
-fn close_opt_fh(vfs: &mut Vfs, fh: &mut Option<FileHandle>) {
+pub(crate) fn close_opt_fh(vfs: &mut Vfs, fh: &mut Option<FileHandle>) {
     if let Some(handle) = fh.take() {
         let _ = vfs.close(handle);
     }

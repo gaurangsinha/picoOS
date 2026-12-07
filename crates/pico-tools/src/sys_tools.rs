@@ -11,7 +11,10 @@ const HELP_LINES: &[&str] = &[
     "ls [path]        cat [file...]      echo [-n] [args]\n",
     "tee [-a] <file>  head [-n N] [file] tail [-n N] [file]\n",
     "cp <src> <dst>   rm <path>          mkdir <path>\n",
-    "stat <path>      jobs               kill <id>\n",
+    "stat <path>      grep [-v] <pat>    cut [-d C] -f N\n",
+    "tr [-d] <s1> [2] wc [-lwc] [file]   cmp [a] <op> <b>\n",
+    "changed          debounce <ms>      toggle [file]\n",
+    "watch <ms> <cmd> jobs               kill <id>\n",
     "sleep <dur>      uptime             free\n",
     "reboot [mode]    help\n",
 ];
@@ -44,6 +47,20 @@ pub(crate) fn build_jobs(cmd: &ExpandedCommand) -> Result<JobsTask, &'static str
 }
 
 impl JobsTask {
+    pub(crate) const fn new() -> Self {
+        Self {
+            built: false,
+            buf: [0; 256],
+            len: 0,
+            pos: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.built = false;
+        self.pos = 0;
+    }
+
     pub(crate) fn poll_step<H: HalBundle>(
         &mut self,
         io: &mut StageIo,

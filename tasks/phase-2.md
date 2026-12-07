@@ -22,7 +22,7 @@ Goal: Build the power-loss-safe `pico-flashfs` from scratch, mount persistent `/
   - **Scope:** Mount `pico-flashfs` at `/etc` in `pico-vfs`, report flash utilization in `/dev/sys/mem`, and implement `echo factory-reset > /dev/sys/reboot` (and `SysControl::factory_reset`) to cleanly erase `/etc` before rebooting.
   - **Measurable Outcome:** VFS tests persist files in `/etc`, remount a fresh `PicoKernel` over the same `MockFlash` verifying persistence, and verify `factory-reset` wipes `/etc` completely; `cargo xtask mcdc -p pico-vfs` passes at `100.00%`.
 
-- [ ] **P2-05: Text & Embedded Stream Filter Tools (`pico-tools`)**
+- [x] **P2-05: Text & Embedded Stream Filter Tools (`pico-tools`)**
   - **Dependencies:** P1-08
   - **Scope:** Implement the remaining stream & embedded utilities in `crates/pico-tools`: `grep` (line substring/invert `-v`), `cut` (`-d`, `-f`), `tr`, `wc` (`-l`, `-w`, `-c`), `cmp` (`-gt`, `-lt`, `-eq`, `-ne`), `changed` (suppress duplicate consecutive lines), `debounce <ms>`, `toggle [file]`, and `watch <ms> <cmd>`.
   - **Measurable Outcome:** Deterministic executor-time tests prove `debounce 50` collapses 10 ms bounce bursts into one event, `changed` suppresses duplicates, `toggle /dev/gpio/22/val` flips `0↔1` per input line, `watch` ticks cleanly and stops on `Ctrl-C`/`BrokenPipe`; `cargo xtask mcdc -p pico-tools` passes at `100.00%`.

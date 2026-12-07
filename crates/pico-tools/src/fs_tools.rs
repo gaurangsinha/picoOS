@@ -41,8 +41,12 @@ pub(crate) fn build_ls(cmd: &ExpandedCommand) -> Result<LsTask, &'static str> {
     if cmd.argc() > 2 {
         return Err("usage: ls [path]\n");
     }
+    build_ls_opt(cmd.arg(1))
+}
+
+pub(crate) fn build_ls_opt(arg: Option<&str>) -> Result<LsTask, &'static str> {
     let mut path = [0u8; MAX_PATH_LEN];
-    let path_len = if let Some(arg) = cmd.arg(1) {
+    let path_len = if let Some(arg) = arg {
         if arg.starts_with('-') {
             return Err("ls: unknown option\n");
         }
@@ -65,6 +69,14 @@ pub(crate) fn build_ls(cmd: &ExpandedCommand) -> Result<LsTask, &'static str> {
 }
 
 impl LsTask {
+    pub(crate) fn reset(&mut self) {
+        self.offset = 0;
+        self.initialized = false;
+        self.single_file = false;
+        self.pos = 0;
+        self.len = 0;
+    }
+
     pub(crate) fn poll_step<H: HalBundle>(
         &mut self,
         io: &mut StageIo,
