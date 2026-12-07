@@ -7,7 +7,7 @@ Goal: Build the custom stackless async executor, bounded async pipes, unified VF
   - **Scope:** Define `#![no_std]`, zero-alloc async/non-blocking traits and error types in `crates/pico-hal-traits`: `Clock` (monotonic `now_us`), `GpioBank` (pins 0..28 + `wl0`, `GpioMode`, edge wait), `PwmBank`, `AdcBank` (channels 0..2 + die temp), `FlashDevice` (4 KB erase / 256 B write / read), `ConsoleIo` (byte stream RX/TX), `EntropySource`, `SysControl` (`reboot`, `bootsel`, `factory_reset`, `mem_stats`), and `NetControl` (Wi-Fi status/scan/ctl).
   - **Measurable Outcome:** `cargo xtask mcdc -p pico-hal-traits` exits `0` with `100.00%` line/region/function/branch coverage, and `cargo check --target thumbv6m-none-eabi -p pico-hal-traits` passes.
 
-- [ ] **P1-02: Custom Stackless Async Executor (`pico-exec`)**
+- [x] **P1-02: Custom Stackless Async Executor (`pico-exec`)**
   - **Dependencies:** P1-01
   - **Scope:** Implement a custom `#![no_std]` stackless async executor from scratch in `crates/pico-exec`: static fixed-size task slab (32 task slots), bitmap ready-queue + inline `RawWaker` vtable (zero `alloc`), timer/deadline wait queue using `Clock`, task cancellation (`TaskHandle::cancel()`), and deterministic `poll_once()` / `run_until_idle()` entrypoints for host testing.
   - **Measurable Outcome:** Unit tests verify spawning up to capacity (`32` tasks), `TaskFull` error on the 33rd, waker-triggered wakeup, timer expiration order, and cancellation cleanup; `cargo xtask mcdc -p pico-exec` passes at `100.00%`.

@@ -1,5 +1,5 @@
 #![no_std]
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
 
 use core::task::{Context, Poll};
 
