@@ -7,7 +7,7 @@ Goal: Build the power-loss-safe `pico-flashfs` from scratch, mount persistent `/
   - **Scope:** Implement pure-Rust `#![no_std]` CRC32 (IEEE 802.3), 16-byte sector header codec (`magic`, `erase_gen`, `sector_seq`, `header_crc32`), and 256 B page-aligned log record encoder/decoder (`Write`, `Delete`, `Mkdir`) with strict bounds validation against `FlashDevice`.
   - **Measurable Outcome:** Round-trip and single-bit-flip corruption tests verify every header/record field fails validation cleanly without panicking; `cargo xtask mcdc -p pico-flashfs` passes at `100.00%`.
 
-- [ ] **P2-02: Log-Structured Append, Mount Recovery & RAM Index (`pico-flashfs`)**
+- [x] **P2-02: Log-Structured Append, Mount Recovery & RAM Index (`pico-flashfs`)**
   - **Dependencies:** P2-01
   - **Scope:** Implement `FlashFs::mount()` and `format()`, scanning all 256 × 4 KB sectors, rebuilding the fixed-size in-RAM path index, honoring `Delete` tombstones, handling partial/torn tail records at mount time, and implementing VFS operations (`open`, `read`, `write`, `append`, `truncate`, `list`, `stat`, `mkdir`, `rm`).
   - **Measurable Outcome:** Tests verify formatting, hierarchical `/etc/www/index.html` create/read/overwrite/delete across remounts, ignoring torn tail records while preserving earlier valid data, and bounded-index overflow error; `cargo xtask mcdc -p pico-flashfs` passes at `100.00%`.

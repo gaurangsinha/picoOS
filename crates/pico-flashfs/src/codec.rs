@@ -51,6 +51,13 @@ pub enum FlashFsError {
     InvalidPath,
     InvalidLength,
     BufferTooSmall,
+    NotFound,
+    AlreadyExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    NoSpace,
+    Unformatted,
 }
 
 impl From<HalError> for FlashFsError {
@@ -71,6 +78,13 @@ impl FlashFsError {
             Self::InvalidPath => "invalid flashfs path",
             Self::InvalidLength => "invalid record length",
             Self::BufferTooSmall => "buffer too small",
+            Self::NotFound => "not found",
+            Self::AlreadyExists => "already exists",
+            Self::NotADirectory => "not a directory",
+            Self::IsADirectory => "is a directory",
+            Self::DirectoryNotEmpty => "directory not empty",
+            Self::NoSpace => "no space left",
+            Self::Unformatted => "flashfs not formatted",
         }
     }
 }
@@ -280,6 +294,42 @@ pub fn padded_record_len(
     Ok(padded)
 }
 
+/// Seals a page-aligned log record in place inside `buf`, assuming payload bytes (if any) are
+/// already populated at `RECORD_HEADER_SIZE + path.len() .. RECORD_HEADER_SIZE + path.len() + data_len`.
+pub fn seal_record_in_place(
+    buf: &mut [u8],
+    seq: u32,
+    kind: RecordKind,
+    path: &str,
+    data_len: usize,
+) -> Result<usize, FlashFsError> {
+    if seq == 0 {
+        return Err(FlashFsError::InvalidLength);
+    }
+    validate_rel_path(path)?;
+    let padded = padded_record_len(kind, path.len(), data_len)?;
+    if buf.len() < padded {
+        return Err(FlashFsError::BufferTooSmall);
+    }
+    let crc_offset = RECORD_HEADER_SIZE + path.len() + data_len;
+    let slice = buf.get_mut(..padded).unwrap_or(&mut []);
+    slice
+        .get_mut(crc_offset..padded)
+        .unwrap_or(&mut [])
+        .fill(FLASH_ERASED_BYTE);
+    write_u32_at(slice, 0, RECORD_MAGIC);
+    write_u32_at(slice, 4, seq);
+    write_byte_at(slice, 8, kind.to_u8());
+    let path_len_u16 = u16::try_from(path.len()).unwrap_or(0);
+    let data_len_u32 = u32::try_from(data_len).unwrap_or(0);
+    write_u16_at(slice, 9, path_len_u16);
+    write_u32_at(slice, 11, data_len_u32);
+    write_bytes_at(slice, RECORD_HEADER_SIZE, path.as_bytes());
+    let sum = crc32(slice.get(..crc_offset).unwrap_or(&[]));
+    write_u32_at(slice, crc_offset, sum);
+    Ok(padded)
+}
+
 /// Encodes and CRC32-seals a page-aligned log record into `out`, returning the bytes written.
 pub fn encode_record(
     seq: u32,
@@ -288,30 +338,12 @@ pub fn encode_record(
     data: &[u8],
     out: &mut [u8],
 ) -> Result<usize, FlashFsError> {
-    if seq == 0 {
-        return Err(FlashFsError::InvalidLength);
+    let payload_off = RECORD_HEADER_SIZE.saturating_add(path.len());
+    let needed = payload_off.saturating_add(data.len());
+    if needed <= out.len() {
+        write_bytes_at(out, payload_off, data);
     }
-    validate_rel_path(path)?;
-    let padded = padded_record_len(kind, path.len(), data.len())?;
-    if out.len() < padded {
-        return Err(FlashFsError::BufferTooSmall);
-    }
-    let slice = out.get_mut(..padded).unwrap_or(&mut []);
-    slice.fill(FLASH_ERASED_BYTE);
-    write_u32_at(slice, 0, RECORD_MAGIC);
-    write_u32_at(slice, 4, seq);
-    write_byte_at(slice, 8, kind.to_u8());
-    let path_len_u16 = u16::try_from(path.len()).unwrap_or(0);
-    let data_len_u32 = u32::try_from(data.len()).unwrap_or(0);
-    write_u16_at(slice, 9, path_len_u16);
-    write_u32_at(slice, 11, data_len_u32);
-    write_bytes_at(slice, RECORD_HEADER_SIZE, path.as_bytes());
-    let data_offset = RECORD_HEADER_SIZE + path.len();
-    write_bytes_at(slice, data_offset, data);
-    let crc_offset = data_offset + data.len();
-    let sum = crc32(slice.get(..crc_offset).unwrap_or(&[]));
-    write_u32_at(slice, crc_offset, sum);
-    Ok(padded)
+    seal_record_in_place(out, seq, kind, path, data.len())
 }
 
 /// Decodes and CRC32-verifies a page-aligned log record from `buf`.

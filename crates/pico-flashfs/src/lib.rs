@@ -3,15 +3,18 @@
 
 pub mod codec;
 pub mod crc32;
+pub mod fs;
 
 pub use codec::{
     align_up_page, decode_record, encode_record, is_erased, padded_record_len,
-    read_record_header_from_flash, validate_rel_path, write_record_pages, DecodedRecord,
-    FlashFsError, RecordHeader, RecordKind, SectorHeader, MAX_PATH_LEN, MAX_SECTOR_RECORD_BYTES,
-    PAGES_PER_SECTOR, PAGE_SIZE, RECORD_CRC_SIZE, RECORD_HEADER_SIZE, RECORD_MAGIC,
-    RECORD_OVERHEAD, SECTOR_DATA_OFFSET, SECTOR_HEADER_SIZE, SECTOR_MAGIC, SECTOR_SIZE,
+    read_record_header_from_flash, seal_record_in_place, validate_rel_path, write_record_pages,
+    DecodedRecord, FlashFsError, RecordHeader, RecordKind, SectorHeader, MAX_PATH_LEN,
+    MAX_SECTOR_RECORD_BYTES, PAGES_PER_SECTOR, PAGE_SIZE, RECORD_CRC_SIZE, RECORD_HEADER_SIZE,
+    RECORD_MAGIC, RECORD_OVERHEAD, SECTOR_DATA_OFFSET, SECTOR_HEADER_SIZE, SECTOR_MAGIC,
+    SECTOR_SIZE,
 };
 pub use crc32::{crc32, crc32_finalize, crc32_init, crc32_update};
+pub use fs::{FlashFs, FlashStat, MAX_INDEX_ENTRIES, MAX_SECTORS, MIN_SECTORS};
 
 /// Returns true when `offset` aligns cleanly to a non-zero flash page size.
 pub fn is_page_aligned(offset: usize, page_size: usize) -> bool {
@@ -24,6 +27,8 @@ pub fn is_page_aligned(offset: usize, page_size: usize) -> bool {
 mod tests {
     extern crate std;
 
+    use std::format;
+    use std::string::String;
     use std::vec;
     use std::vec::Vec;
 
@@ -37,15 +42,25 @@ mod tests {
     struct MemFlash {
         data: Vec<u8>,
         fail_read: bool,
+        fail_read_after: Option<usize>,
+        reads: core::cell::Cell<usize>,
         fail_program: bool,
+        fail_erase: bool,
     }
 
     impl MemFlash {
         fn new(sectors: usize) -> Self {
+            Self::from_bytes(vec![FLASH_ERASED_BYTE; sectors * SECTOR_SIZE])
+        }
+
+        fn from_bytes(data: Vec<u8>) -> Self {
             Self {
-                data: vec![FLASH_ERASED_BYTE; sectors * SECTOR_SIZE],
+                data,
                 fail_read: false,
+                fail_read_after: None,
+                reads: core::cell::Cell::new(0),
                 fail_program: false,
+                fail_erase: false,
             }
         }
     }
@@ -56,8 +71,15 @@ mod tests {
         }
 
         fn read(&self, offset: usize, buf: &mut [u8]) -> Result<(), HalError> {
+            let cur = self.reads.get();
+            self.reads.set(cur + 1);
             if self.fail_read {
                 return Err(HalError::IoError);
+            }
+            if let Some(target) = self.fail_read_after {
+                if cur >= target {
+                    return Err(HalError::IoError);
+                }
             }
             validate_flash_read(offset, buf.len(), self.data.len())?;
             buf.copy_from_slice(&self.data[offset..offset + buf.len()]);
@@ -79,6 +101,9 @@ mod tests {
         }
 
         fn erase_sector(&mut self, offset: usize) -> Result<(), HalError> {
+            if self.fail_erase {
+                return Err(HalError::IoError);
+            }
             validate_flash_erase(offset, self.data.len())?;
             self.data[offset..offset + SECTOR_SIZE].fill(FLASH_ERASED_BYTE);
             Ok(())
@@ -119,6 +144,13 @@ mod tests {
             FlashFsError::InvalidPath,
             FlashFsError::InvalidLength,
             FlashFsError::BufferTooSmall,
+            FlashFsError::NotFound,
+            FlashFsError::AlreadyExists,
+            FlashFsError::NotADirectory,
+            FlashFsError::IsADirectory,
+            FlashFsError::DirectoryNotEmpty,
+            FlashFsError::NoSpace,
+            FlashFsError::Unformatted,
         ];
         for e in errs {
             assert!(!e.as_str().is_empty());
@@ -159,7 +191,6 @@ mod tests {
             Err(FlashFsError::Erased)
         );
 
-        // Single-bit flip in every byte of the 16-byte sector header must fail cleanly.
         for byte_idx in 0..SECTOR_HEADER_SIZE {
             for bit in 0..8 {
                 let mut corrupted = page;
@@ -208,7 +239,6 @@ mod tests {
     fn record_round_trip_single_bit_flip_and_flash_page_io() {
         let mut buf = [0u8; MAX_SECTOR_RECORD_BYTES];
 
-        // Write record round-trip
         let payload = b"hello picoOS persistent config\n";
         let len =
             encode_record(11, RecordKind::Write, "www/index.html", payload, &mut buf).unwrap();
@@ -220,7 +250,6 @@ mod tests {
         assert_eq!(decoded.data, payload);
         assert_eq!(decoded.padded_len, PAGE_SIZE);
 
-        // Single-bit flip in EVERY active byte of header + path + payload + CRC must fail cleanly.
         let active_len = RECORD_OVERHEAD + "www/index.html".len() + payload.len();
         for byte_idx in 0..active_len {
             let mut corrupted = [0u8; PAGE_SIZE];
@@ -230,7 +259,6 @@ mod tests {
             assert!(res.is_err(), "byte {byte_idx} accepted corruption");
         }
 
-        // Delete and Mkdir round-trips
         let del_len = encode_record(12, RecordKind::Delete, "old.txt", b"", &mut buf).unwrap();
         assert_eq!(
             decode_record(&buf[..del_len]),
@@ -248,7 +276,6 @@ mod tests {
             Ok(RecordKind::Mkdir)
         );
 
-        // Validation errors cleanly rejected without panicking
         assert_eq!(
             encode_record(0, RecordKind::Write, "a", b"x", &mut buf),
             Err(FlashFsError::InvalidLength)
@@ -286,8 +313,12 @@ mod tests {
             encode_record(1, RecordKind::Write, "a", b"x", &mut tiny),
             Err(FlashFsError::BufferTooSmall)
         );
+        let mut barely_short = [0u8; 30];
+        assert_eq!(
+            encode_record(1, RecordKind::Write, "a", b"x", &mut barely_short),
+            Err(FlashFsError::BufferTooSmall)
+        );
 
-        // RecordHeader edge errors (short, erased, bad magic, seq=0, bad kind, truncated record)
         assert_eq!(
             RecordHeader::decode_header(&tiny),
             Err(FlashFsError::BufferTooSmall)
@@ -297,7 +328,6 @@ mod tests {
             Err(FlashFsError::Erased)
         );
 
-        // Synthesize valid-CRC records with bad UTF-8 or bad path to exercise post-CRC path guards
         let mut bad_utf8 = [FLASH_ERASED_BYTE; PAGE_SIZE];
         bad_utf8[..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
         bad_utf8[4..8].copy_from_slice(&1u32.to_le_bytes());
@@ -315,13 +345,11 @@ mod tests {
         bad_dot_path[17..21].copy_from_slice(&dot_crc.to_le_bytes());
         assert_eq!(decode_record(&bad_dot_path), Err(FlashFsError::InvalidPath));
 
-        // Buffer smaller than padded_len
         assert_eq!(
             decode_record(&bad_dot_path[..RECORD_HEADER_SIZE]),
             Err(FlashFsError::BufferTooSmall)
         );
 
-        // Bad seq == 0 and bad kind == 9 and u32::MAX overflow in decode_header
         let mut hdr_mut = [0u8; RECORD_HEADER_SIZE];
         hdr_mut[..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
         assert_eq!(
@@ -342,7 +370,6 @@ mod tests {
             Err(FlashFsError::InvalidLength)
         );
 
-        // Multi-page record flash write + read_record_header_from_flash
         let large_payload = vec![b'P'; 600];
         let large_len = encode_record(
             14,
@@ -371,7 +398,6 @@ mod tests {
         let round = decode_record(&page_read).unwrap();
         assert_eq!(round.data, large_payload.as_slice());
 
-        // Flash page write/read bounds and alignment guards
         assert_eq!(
             write_record_pages(&mut flash, 0, SECTOR_DATA_OFFSET, &[]),
             Err(FlashFsError::InvalidLength)
@@ -428,6 +454,489 @@ mod tests {
         flash.fail_read = true;
         assert_eq!(
             read_record_header_from_flash(&flash, 0, SECTOR_DATA_OFFSET),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+    }
+
+    #[test]
+    fn flashfs_format_hierarchy_remount_list_rw_and_delete() {
+        let mut flash = MemFlash::new(4);
+        assert_eq!(
+            FlashFs::mount(&flash).err(),
+            Some(FlashFsError::Unformatted)
+        );
+
+        let mut fs = FlashFs::mount_or_format(&mut flash).unwrap();
+        assert_eq!(fs.gc_count(), 0);
+        assert_eq!(fs.sector_erase_gen(0), Some(1));
+        assert_eq!(fs.sector_erase_gen(99), None);
+        assert_eq!(fs.sector_usage(), (1, 4));
+        assert_eq!(fs.entry_count(), 0);
+        assert_eq!(
+            fs.stat(""),
+            Ok(FlashStat {
+                is_dir: true,
+                size: 0
+            })
+        );
+
+        // Hierarchy: /etc/www/index.html + /etc/www/sub/app.css + empty file
+        fs.mkdir(&mut flash, "www").unwrap();
+        assert_eq!(
+            fs.mkdir(&mut flash, "www"),
+            Err(FlashFsError::AlreadyExists)
+        );
+        fs.mkdir(&mut flash, "www/sub").unwrap();
+        fs.write_at(&mut flash, "www/index.html", 0, b"<h1>hi</h1>", true, false)
+            .unwrap();
+        fs.write_at(&mut flash, "www/sub/app.css", 0, b"body{}", true, false)
+            .unwrap();
+        fs.write_at(&mut flash, "empty.txt", 0, b"", true, false)
+            .unwrap();
+        // Partial overwrite + append + truncate on existing file and empty file
+        fs.write_at(&mut flash, "empty.txt", 0, b"a", false, false)
+            .unwrap();
+        fs.write_at(&mut flash, "www/index.html", 4, b"OK", false, false)
+            .unwrap();
+        fs.write_at(&mut flash, "www/index.html", 0, b"!", false, true)
+            .unwrap();
+
+        let mut read_buf = [0u8; 64];
+        let n = fs
+            .read_at(&flash, "www/index.html", 0, &mut read_buf)
+            .unwrap();
+        assert_eq!(&read_buf[..n], b"<h1>OK</h1>!");
+        assert_eq!(
+            fs.read_at(&flash, "www/index.html", 99, &mut read_buf),
+            Ok(0)
+        );
+        assert_eq!(fs.read_at(&flash, "www/index.html", 0, &mut []), Ok(0));
+
+        // Directory & file list checks
+        let mut root_names: Vec<(String, bool)> = Vec::new();
+        fs.list("", &mut |name, st| {
+            root_names.push((String::from(name), st.is_dir));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            root_names,
+            vec![
+                (String::from("www"), true),
+                (String::from("empty.txt"), false)
+            ]
+        );
+
+        let mut www_names: Vec<String> = Vec::new();
+        fs.list("www", &mut |name, _| {
+            www_names.push(String::from(name));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            www_names,
+            vec![String::from("sub"), String::from("index.html")]
+        );
+
+        // Visitor error propagation
+        assert_eq!(
+            fs.list("", &mut |_, _| Err(FlashFsError::BufferTooSmall)),
+            Err(FlashFsError::BufferTooSmall)
+        );
+        assert_eq!(
+            fs.list("missing", &mut |_, _| Ok(())),
+            Err(FlashFsError::NotFound)
+        );
+        assert_eq!(
+            fs.list("www/index.html", &mut |_, _| Ok(())),
+            Err(FlashFsError::NotADirectory)
+        );
+
+        // Remove non-empty directory fails until children removed
+        assert_eq!(
+            fs.remove(&mut flash, "www"),
+            Err(FlashFsError::DirectoryNotEmpty)
+        );
+        assert_eq!(fs.remove(&mut flash, "nope"), Err(FlashFsError::NotFound));
+        fs.remove(&mut flash, "empty.txt").unwrap();
+
+        // Remount fresh FlashFs over same flash and verify full persistence
+        let mut fs2 = FlashFs::mount_or_format(&mut flash).unwrap();
+        assert_eq!(fs2.entry_count(), 4);
+        assert_eq!(fs2.stat("empty.txt"), Err(FlashFsError::NotFound));
+        let n2 = fs2
+            .read_at(&flash, "www/index.html", 0, &mut read_buf)
+            .unwrap();
+        assert_eq!(&read_buf[..n2], b"<h1>OK</h1>!");
+        assert!(fs2.usage_bytes().0 > 0);
+
+        // Delete remaining files/dirs cleanly and factory reset via erase_all
+        fs2.remove(&mut flash, "www/sub/app.css").unwrap();
+        fs2.remove(&mut flash, "www/sub").unwrap();
+        fs2.remove(&mut flash, "www/index.html").unwrap();
+        fs2.remove(&mut flash, "www").unwrap();
+        assert_eq!(fs2.entry_count(), 0);
+        fs2.erase_all(&mut flash).unwrap();
+        assert_eq!(fs2.entry_count(), 0);
+
+        // Error checks on operations
+        fs2.mkdir(&mut flash, "d").unwrap();
+        fs2.write_at(&mut flash, "f", 0, b"x", true, false).unwrap();
+        assert_eq!(
+            fs2.write_at(&mut flash, "d", 0, b"x", true, false),
+            Err(FlashFsError::IsADirectory)
+        );
+        assert_eq!(
+            fs2.read_at(&flash, "d", 0, &mut read_buf),
+            Err(FlashFsError::IsADirectory)
+        );
+        assert_eq!(
+            fs2.read_at(&flash, "no", 0, &mut read_buf),
+            Err(FlashFsError::NotFound)
+        );
+        assert_eq!(
+            fs2.write_at(&mut flash, "no/x", 0, b"x", true, false),
+            Err(FlashFsError::NotFound)
+        );
+        assert_eq!(
+            fs2.write_at(&mut flash, "f/x", 0, b"x", true, false),
+            Err(FlashFsError::NotADirectory)
+        );
+        assert_eq!(
+            fs2.write_at(
+                &mut flash,
+                "f",
+                MAX_SECTOR_RECORD_BYTES + 1,
+                b"x",
+                false,
+                false
+            ),
+            Err(FlashFsError::InvalidLength)
+        );
+        assert_eq!(
+            fs2.write_at(
+                &mut flash,
+                "f",
+                0,
+                &[0u8; MAX_SECTOR_RECORD_BYTES + 1],
+                false,
+                false
+            ),
+            Err(FlashFsError::InvalidLength)
+        );
+        assert_eq!(
+            fs2.write_at(&mut flash, "f", 2000, &[0u8; 2000], false, false),
+            Err(FlashFsError::InvalidLength)
+        );
+        assert_eq!(fs2.stat(".."), Err(FlashFsError::InvalidPath));
+        assert_eq!(
+            fs2.list("..", &mut |_, _| Ok(())),
+            Err(FlashFsError::InvalidPath)
+        );
+        assert_eq!(
+            fs2.read_at(&flash, "..", 0, &mut read_buf),
+            Err(FlashFsError::InvalidPath)
+        );
+        assert_eq!(
+            fs2.write_at(&mut flash, "..", 0, b"x", true, false),
+            Err(FlashFsError::InvalidPath)
+        );
+        assert_eq!(fs2.mkdir(&mut flash, ".."), Err(FlashFsError::InvalidPath));
+        assert_eq!(fs2.mkdir(&mut flash, "no/sub"), Err(FlashFsError::NotFound));
+        assert_eq!(fs2.remove(&mut flash, ".."), Err(FlashFsError::InvalidPath));
+    }
+
+    #[test]
+    fn flashfs_torn_tails_sector_rollover_sorting_and_capacity_limits() {
+        // Test sector sequence sorting across sectors, torn headers, torn records, full sector,
+        // sparse reserve limit (<2 erased sectors), and MAX_INDEX_ENTRIES saturation.
+        let mut flash = MemFlash::new(4);
+        let mut fs = FlashFs::format(&mut flash).unwrap();
+
+        // Fill sector 0 (3840 bytes usable) using 15 x 256B writes of same file so it spills into sector 1
+        for i in 0..16u8 {
+            fs.write_at(&mut flash, "k", 0, &[i], true, false).unwrap();
+        }
+        assert_eq!(fs.sector_usage().0, 2);
+
+        // Saturate sectors 1 and 2 until erased_count == 1 (spare sector reserved -> NoSpace)
+        let big = vec![b'B'; 1800];
+        let err = loop {
+            match fs.write_at(&mut flash, "k", 0, &big, true, false) {
+                Ok(_) => {}
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, FlashFsError::NoSpace);
+
+        // Corrupt sector header on sector 3 (unused spare -> InvalidMagic on mount)
+        flash.data[3 * SECTOR_SIZE] = 0x00;
+        // Write a full 256B-sealed file at sector 1 and a torn tail record at free slot in current head
+        let mut flash_torn = MemFlash::new(3);
+        // Put sector_seq = 2 on sector 0, sector_seq = 1 on sector 1 (reverse order -> exercises sort!)
+        SectorHeader {
+            erase_gen: 1,
+            sector_seq: 2,
+        }
+        .write_to_flash(&mut flash_torn, 0)
+        .unwrap();
+        SectorHeader {
+            erase_gen: 1,
+            sector_seq: 1,
+        }
+        .write_to_flash(&mut flash_torn, 1)
+        .unwrap();
+        // Sector 2 has corrupted CRC header (marked Invalid cleanly)
+        let mut bad_hdr = [0u8; PAGE_SIZE];
+        SectorHeader {
+            erase_gen: 1,
+            sector_seq: 99,
+        }
+        .encode_page(&mut bad_hdr);
+        bad_hdr[12] ^= 0xFF;
+        flash_torn.program_page(2 * SECTOR_SIZE, &bad_hdr).unwrap();
+
+        // Sector 1 has valid Delete("ghost") (missing entry tombstone) + valid Write("a", "v1") + torn CRC record
+        let mut rbuf = [0u8; MAX_SECTOR_RECORD_BYTES];
+        let l1 = encode_record(1, RecordKind::Delete, "ghost", b"", &mut rbuf).unwrap();
+        write_record_pages(&mut flash_torn, 1, SECTOR_DATA_OFFSET, &rbuf[..l1]).unwrap();
+        let l2 = encode_record(2, RecordKind::Write, "a", b"v1", &mut rbuf).unwrap();
+        write_record_pages(&mut flash_torn, 1, SECTOR_DATA_OFFSET + l1, &rbuf[..l2]).unwrap();
+        // Append torn header at next page of sector 1 (Corrupt magic -> broken)
+        let mut garbage = [FLASH_ERASED_BYTE; PAGE_SIZE];
+        garbage[0..4].copy_from_slice(b"BAD!");
+        flash_torn
+            .program_page(SECTOR_SIZE + SECTOR_DATA_OFFSET + l1 + l2, &garbage)
+            .unwrap();
+
+        // Sector 0 has valid Write("b", "v2") followed by torn-CRC valid header at end of sector 0
+        let l3 = encode_record(3, RecordKind::Write, "b", b"v2", &mut rbuf).unwrap();
+        write_record_pages(&mut flash_torn, 0, SECTOR_DATA_OFFSET, &rbuf[..l3]).unwrap();
+        // Fill middle of sector 0 with an entry right before last page, then at last page write valid header claiming 512B (overflows sector!)
+        let l4 = encode_record(4, RecordKind::Write, "c", b"ok", &mut rbuf).unwrap();
+        write_record_pages(&mut flash_torn, 0, SECTOR_SIZE - PAGE_SIZE * 2, &rbuf[..l4]).unwrap();
+        // At SECTOR_DATA_OFFSET + l3, write valid-looking record whose CRC byte is corrupted
+        let l_bad = encode_record(5, RecordKind::Write, "bad", b"xyz", &mut rbuf).unwrap();
+        rbuf[RECORD_HEADER_SIZE + 3] ^= 0xFF;
+        write_record_pages(&mut flash_torn, 0, SECTOR_DATA_OFFSET + l3, &rbuf[..l_bad]).unwrap();
+
+        let remounted = FlashFs::mount(&flash_torn).unwrap();
+        assert_eq!(
+            remounted.stat("a"),
+            Ok(FlashStat {
+                is_dir: false,
+                size: 2
+            })
+        );
+        assert_eq!(
+            remounted.stat("b"),
+            Ok(FlashStat {
+                is_dir: false,
+                size: 2
+            })
+        );
+        assert_eq!(remounted.stat("bad"), Err(FlashFsError::NotFound));
+
+        // Also test oversize record header right at last page of sector (off + padded > SECTOR_SIZE) + exact full sector termination
+        let mut flash_end = MemFlash::new(2);
+        SectorHeader {
+            erase_gen: 1,
+            sector_seq: 1,
+        }
+        .write_to_flash(&mut flash_end, 0)
+        .unwrap();
+        // Record claiming 512B starting at SECTOR_SIZE - 256
+        let large_hdr_len =
+            encode_record(1, RecordKind::Write, "big", &[b'X'; 300], &mut rbuf).unwrap();
+        assert_eq!(large_hdr_len, PAGE_SIZE * 2);
+        flash_end
+            .program_page(SECTOR_SIZE - PAGE_SIZE, &rbuf[..PAGE_SIZE])
+            .unwrap();
+        let mut fill_page = [FLASH_ERASED_BYTE; PAGE_SIZE];
+        let mut off = SECTOR_DATA_OFFSET;
+        while off < SECTOR_SIZE - PAGE_SIZE {
+            let plen = encode_record(
+                (off as u32) / 256 + 10,
+                RecordKind::Write,
+                "f",
+                b"z",
+                &mut fill_page,
+            )
+            .unwrap();
+            flash_end.program_page(off, &fill_page[..plen]).unwrap();
+            off += plen;
+        }
+        let fs_end = FlashFs::mount(&flash_end).unwrap();
+        // With 0 erased sectors left when head is sealed full, write returns NoSpace via `best_erased == None`!
+        SectorHeader {
+            erase_gen: 1,
+            sector_seq: 2,
+        }
+        .write_to_flash(&mut flash_end, 1)
+        .unwrap();
+        // Also fill sector 1 completely so `while off < SECTOR_SIZE` naturally exits at SECTOR_SIZE!
+        let mut off2 = SECTOR_DATA_OFFSET;
+        while off2 < SECTOR_SIZE {
+            let plen = encode_record(
+                100 + (off2 as u32) / 256,
+                RecordKind::Write,
+                "f",
+                b"z",
+                &mut fill_page,
+            )
+            .unwrap();
+            flash_end
+                .program_page(SECTOR_SIZE + off2, &fill_page[..plen])
+                .unwrap();
+            off2 += plen;
+        }
+        let mut fs_full = FlashFs::mount(&flash_end).unwrap();
+        assert_eq!(
+            fs_full.write_at(&mut flash_end, "f", 0, b"new", true, false),
+            Err(FlashFsError::NoSpace)
+        );
+        assert_eq!(
+            fs_full.mkdir(&mut flash_end, "new_dir"),
+            Err(FlashFsError::NoSpace)
+        );
+        assert_eq!(
+            fs_full.remove(&mut flash_end, "f"),
+            Err(FlashFsError::NoSpace)
+        );
+        let _ = fs_end.entry_count();
+
+        // Bounded index overflow: 64 active entries OK, 65th fails both in write_at/mkdir and mount!
+        let mut flash_idx = MemFlash::new(6);
+        let mut fs_idx = FlashFs::format(&mut flash_idx).unwrap();
+        for i in 0..MAX_INDEX_ENTRIES {
+            let name = format!("f{i}");
+            fs_idx
+                .write_at(&mut flash_idx, &name, 0, b"x", true, false)
+                .unwrap();
+        }
+        assert_eq!(
+            fs_idx.write_at(&mut flash_idx, "extra", 0, b"x", true, false),
+            Err(FlashFsError::NoSpace)
+        );
+        assert_eq!(
+            fs_idx.mkdir(&mut flash_idx, "extra_dir"),
+            Err(FlashFsError::NoSpace)
+        );
+
+        // Append a 65th unique record straight to flash_idx and confirm mount rejects >64 live entries cleanly
+        let l_extra = encode_record(999, RecordKind::Write, "extra", b"x", &mut rbuf).unwrap();
+        // Put in sector 5 directly
+        SectorHeader {
+            erase_gen: 1,
+            sector_seq: 99,
+        }
+        .write_to_flash(&mut flash_idx, 5)
+        .unwrap();
+        write_record_pages(&mut flash_idx, 5, SECTOR_DATA_OFFSET, &rbuf[..l_extra]).unwrap();
+        assert_eq!(
+            FlashFs::mount(&flash_idx).err(),
+            Some(FlashFsError::NoSpace)
+        );
+
+        // Geometry & HAL I/O error branches during format/mount/read_at/write_at/mkdir/remove
+        let bad_geom_odd = MemFlash::from_bytes(vec![0xFF; 5000]);
+        assert_eq!(
+            FlashFs::mount(&bad_geom_odd).err(),
+            Some(FlashFsError::InvalidLength)
+        );
+        let mut tiny_flash = MemFlash::new(1);
+        assert_eq!(
+            FlashFs::mount(&tiny_flash).err(),
+            Some(FlashFsError::InvalidLength)
+        );
+        assert_eq!(
+            FlashFs::format(&mut tiny_flash).err(),
+            Some(FlashFsError::InvalidLength)
+        );
+
+        let mut err_flash = MemFlash::new(2);
+        err_flash.fail_erase = true;
+        assert_eq!(
+            FlashFs::format(&mut err_flash).err(),
+            Some(FlashFsError::Hal(HalError::IoError))
+        );
+        err_flash.fail_erase = false;
+        err_flash.fail_program = true;
+        assert_eq!(
+            FlashFs::format(&mut err_flash).err(),
+            Some(FlashFsError::Hal(HalError::IoError))
+        );
+        err_flash.fail_program = false;
+        err_flash.fail_read = true;
+        assert_eq!(
+            FlashFs::mount_or_format(&mut err_flash).err(),
+            Some(FlashFsError::Hal(HalError::IoError))
+        );
+
+        // Valid formatted flash where reads fail at header vs record header vs record body
+        let mut base = MemFlash::new(2);
+        let mut fs_b = FlashFs::format(&mut base).unwrap();
+        fs_b.write_at(&mut base, "a", 0, b"123", true, false)
+            .unwrap();
+
+        let mut cr1 = MemFlash::from_bytes(base.data.clone());
+        cr1.fail_read_after = Some(2); // fails on read_record_header_from_flash
+        assert_eq!(
+            FlashFs::mount(&cr1).err(),
+            Some(FlashFsError::Hal(HalError::IoError))
+        );
+
+        let mut cr2 = MemFlash::from_bytes(base.data.clone());
+        cr2.fail_read_after = Some(3); // fails on flash.read of full record body
+        assert_eq!(
+            FlashFs::mount(&cr2).err(),
+            Some(FlashFsError::Hal(HalError::IoError))
+        );
+
+        // Read/program errors during runtime fs ops
+        base.fail_read = true;
+        assert_eq!(
+            fs_b.read_at(&base, "a", 0, &mut [0u8; 4]),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+        assert_eq!(
+            fs_b.write_at(&mut base, "a", 1, b"z", false, false),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+        base.fail_read = false;
+        base.fail_program = true;
+        assert_eq!(
+            fs_b.write_at(&mut base, "a", 0, b"z", true, false),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+        assert_eq!(
+            fs_b.mkdir(&mut base, "sub"),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+        assert_eq!(
+            fs_b.remove(&mut base, "a"),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+        base.fail_program = false;
+        base.fail_erase = true;
+        assert_eq!(
+            fs_b.erase_all(&mut base),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+
+        // Also cover sector rollover write_to_flash failure when > 1 sector needed
+        let mut roll_flash = MemFlash::new(4);
+        let mut fs_roll = FlashFs::format(&mut roll_flash).unwrap();
+        let chunk = vec![b'Q'; 1800];
+        fs_roll
+            .write_at(&mut roll_flash, "x", 0, &chunk, true, false)
+            .unwrap();
+        fs_roll
+            .write_at(&mut roll_flash, "x", 0, &chunk, true, false)
+            .unwrap();
+        roll_flash.fail_program = true;
+        assert_eq!(
+            fs_roll.write_at(&mut roll_flash, "x", 0, &chunk, true, false),
             Err(FlashFsError::Hal(HalError::IoError))
         );
     }
