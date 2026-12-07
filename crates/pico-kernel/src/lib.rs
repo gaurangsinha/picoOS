@@ -8,7 +8,7 @@ use core::pin::pin;
 use core::task::{Context, Poll};
 
 use pico_exec::{Executor, TimerQueue};
-use pico_hal_traits::{Clock, ConsoleIo, HalBundle, SysControl};
+use pico_hal_traits::{Clock, ConsoleIo, FlashDevice, HalBundle, SysControl, FLASH_SECTOR_SIZE};
 use pico_pipe::PipePool;
 use pico_shell::{JobSummary, ParseError, Shell, ShellError, ShellPoll, MAX_JOBS, MAX_LINE_LEN};
 use pico_tools::{BuiltinFactory, ToolTask, TOOL_NAMES};
@@ -38,11 +38,15 @@ pub struct PicoKernel<H: HalBundle> {
 }
 
 impl<H: HalBundle> PicoKernel<H> {
-    /// Creates a kernel instance mounting `/bin` tools and an idle VT100 USB-CDC console.
-    pub fn new(hal: H) -> Self {
+    /// Creates a kernel instance mounting `/bin` tools, `/etc` flashfs (when flash has >= 2 sectors), and USB-CDC TTY.
+    pub fn new(mut hal: H) -> Self {
+        let mut vfs = Vfs::new(TOOL_NAMES);
+        if hal.flash().total_size() >= FLASH_SECTOR_SIZE * 2 {
+            let _ = vfs.mount_etc(hal.flash_mut());
+        }
         Self {
             hal,
-            vfs: Vfs::new(TOOL_NAMES),
+            vfs,
             pipes: PipePool::new(),
             timers: TimerQueue::new(),
             shell: Shell::new(),
@@ -410,19 +414,37 @@ mod tests {
         }
     }
 
-    struct TestFlash;
+    struct TestFlash {
+        data: Vec<u8>,
+    }
+    impl TestFlash {
+        fn empty() -> Self {
+            Self { data: Vec::new() }
+        }
+    }
     impl FlashDevice for TestFlash {
         fn total_size(&self) -> usize {
-            0
+            self.data.len()
         }
-        fn read(&self, _o: usize, _b: &mut [u8]) -> Result<(), HalError> {
-            Err(HalError::NotSupported)
+        fn read(&self, offset: usize, buf: &mut [u8]) -> Result<(), HalError> {
+            pico_hal_traits::validate_flash_read(offset, buf.len(), self.data.len())?;
+            buf.copy_from_slice(&self.data[offset..offset + buf.len()]);
+            Ok(())
         }
-        fn program_page(&mut self, _o: usize, _d: &[u8]) -> Result<(), HalError> {
-            Err(HalError::NotSupported)
+        fn program_page(&mut self, offset: usize, data: &[u8]) -> Result<(), HalError> {
+            pico_hal_traits::validate_flash_program(offset, data.len(), self.data.len())?;
+            for (d, &s) in self.data[offset..offset + data.len()]
+                .iter_mut()
+                .zip(data.iter())
+            {
+                *d &= s;
+            }
+            Ok(())
         }
-        fn erase_sector(&mut self, _o: usize) -> Result<(), HalError> {
-            Err(HalError::NotSupported)
+        fn erase_sector(&mut self, offset: usize) -> Result<(), HalError> {
+            pico_hal_traits::validate_flash_erase(offset, self.data.len())?;
+            self.data[offset..offset + FLASH_SECTOR_SIZE].fill(pico_hal_traits::FLASH_ERASED_BYTE);
+            Ok(())
         }
     }
 
@@ -505,9 +527,11 @@ mod tests {
 
     struct TestSys {
         watchdog_feeds: usize,
+        last_reboot: Option<RebootMode>,
     }
     impl SysControl for TestSys {
-        fn request_reboot(&mut self, _m: RebootMode) -> Result<(), HalError> {
+        fn request_reboot(&mut self, m: RebootMode) -> Result<(), HalError> {
+            self.last_reboot = Some(m);
             Ok(())
         }
         fn feed_watchdog(&mut self) {
@@ -553,6 +577,9 @@ mod tests {
     }
     impl TestHal {
         fn new() -> Self {
+            Self::with_flash(Vec::new())
+        }
+        fn with_flash(data: Vec<u8>) -> Self {
             Self {
                 clock: TestClock { us: Cell::new(0) },
                 gpio: TestGpio {
@@ -562,10 +589,13 @@ mod tests {
                 },
                 pwm: TestPwm,
                 adc: TestAdc,
-                flash: TestFlash,
+                flash: TestFlash { data },
                 console: TestConsole::new(),
                 entropy: TestEntropy,
-                sys: TestSys { watchdog_feeds: 0 },
+                sys: TestSys {
+                    watchdog_feeds: 0,
+                    last_reboot: None,
+                },
                 net: TestNet,
             }
         }
@@ -849,5 +879,55 @@ mod tests {
         assert!(s_eof.eof_received);
         assert!(kernel.eof_received());
         assert_eq!(kernel.tty().edit_str(), "");
+        let _ = TestFlash::empty();
+    }
+
+    #[test]
+    fn kernel_mounts_persistent_etc_remounts_and_factory_resets() {
+        let initial_flash = std::vec![pico_hal_traits::FLASH_ERASED_BYTE; FLASH_SECTOR_SIZE * 4];
+        let mut k1 = PicoKernel::new(TestHal::with_flash(initial_flash));
+        k1.run_until_idle(None, 16);
+        let _ = k1.hal_mut().console.take_tx();
+
+        k1.hal_mut().console.push_input(b"mkdir /etc/www\r");
+        k1.run_until_idle(None, 32);
+        k1.hal_mut()
+            .console
+            .push_input(b"echo hi > /etc/www/index.html\r");
+        k1.run_until_idle(None, 32);
+        k1.hal_mut().console.push_input(b"cat /dev/sys/mem\r");
+        k1.run_until_idle(None, 32);
+        let out1 = k1.hal_mut().console.take_tx();
+        assert!(out1.contains("flash=1/4"), "out1={out1}");
+
+        // Remount a fresh kernel over the same persisted flash image and verify /etc/www/index.html
+        let flash_snapshot = k1.hal().flash.data.clone();
+        let mut k2 = PicoKernel::new(TestHal::with_flash(flash_snapshot));
+        k2.run_until_idle(None, 16);
+        let _ = k2.hal_mut().console.take_tx();
+        k2.hal_mut()
+            .console
+            .push_input(b"cat /etc/www/index.html\r");
+        k2.run_until_idle(None, 32);
+        let out2 = k2.hal_mut().console.take_tx();
+        assert!(out2.contains("hi"), "out2={out2}");
+
+        // Trigger factory reset via `/dev/sys/reboot` and verify fresh kernel boots with wiped `/etc`
+        k2.hal_mut()
+            .console
+            .push_input(b"echo factory-reset > /dev/sys/reboot\r");
+        k2.run_until_idle(None, 32);
+        assert_eq!(k2.hal().sys.last_reboot, Some(RebootMode::FactoryReset));
+
+        let wiped_flash = k2.hal().flash.data.clone();
+        let mut k3 = PicoKernel::new(TestHal::with_flash(wiped_flash));
+        k3.run_until_idle(None, 16);
+        let _ = k3.hal_mut().console.take_tx();
+        k3.hal_mut()
+            .console
+            .push_input(b"cat /etc/www/index.html\r");
+        k3.run_until_idle(None, 32);
+        let out3 = k3.hal_mut().console.take_tx();
+        assert!(out3.contains("not found"), "out3={out3}");
     }
 }

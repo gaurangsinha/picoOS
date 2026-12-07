@@ -5,7 +5,7 @@ use pico_hal_traits::{Clock, HalBundle, RebootMode, SysControl};
 use pico_shell::{ExecEnv, ExpandedCommand, StageIo};
 use pico_vfs::{parse_u64, parse_u8};
 
-use crate::common::{fail_msg, fail_shell, push_bytes, push_u64_dec, write_slice_step};
+use crate::common::{fail_msg, fail_shell, fail_vfs, push_bytes, push_u64_dec, write_slice_step};
 
 const HELP_LINES: &[&str] = &[
     "ls [path]        cat [file...]      echo [-n] [args]\n",
@@ -251,12 +251,16 @@ impl SysTask {
                     );
                     push_ratio(&mut buf, &mut len, b"pipes: ", pipes_used, pipes_cap, b"\n");
                     push_ratio(&mut buf, &mut len, b"tmp:   ", tmp_used, tmp_cap, b" B\n");
+                    let (flash_used, flash_cap) = env
+                        .vfs
+                        .etc_sector_usage()
+                        .unwrap_or((mem.flash_sectors_used, mem.flash_sectors_cap));
                     push_ratio(
                         &mut buf,
                         &mut len,
                         b"flash: ",
-                        mem.flash_sectors_used,
-                        mem.flash_sectors_cap,
+                        flash_used,
+                        flash_cap,
                         b" sectors\n",
                     );
                     *self = Self::Flush {
@@ -266,10 +270,20 @@ impl SysTask {
                     };
                     self.poll_step(io, env, cx)
                 }
-                SysCmdKind::Reboot(mode) => match env.dev.hal.sys_mut().request_reboot(mode) {
-                    Ok(()) => Poll::Ready(0),
-                    Err(e) => fail_msg(io, env, cx, e.as_str().as_bytes()),
-                },
+                SysCmdKind::Reboot(mode) => {
+                    let res = if mode == RebootMode::FactoryReset {
+                        if let Err(e) = env.vfs.factory_reset_etc(env.dev.hal.flash_mut()) {
+                            return fail_vfs(io, env, cx, e);
+                        }
+                        env.dev.hal.sys_mut().factory_reset()
+                    } else {
+                        env.dev.hal.sys_mut().request_reboot(mode)
+                    };
+                    match res {
+                        Ok(()) => Poll::Ready(0),
+                        Err(e) => fail_msg(io, env, cx, e.as_str().as_bytes()),
+                    }
+                }
             },
             Self::Flush { buf, len, pos } => {
                 write_slice_step(io, env, buf, usize::from(*len), pos, cx)

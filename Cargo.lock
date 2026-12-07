@@ -24,6 +24,9 @@ dependencies = [
 [[package]]
 name = "pico-flashfs"
 version = "0.1.0"
+dependencies = [
+ "pico-hal-traits",
+]
 
 [[package]]
 name = "pico-hal-traits"
@@ -32,6 +35,14 @@ version = "0.1.0"
 [[package]]
 name = "pico-kernel"
 version = "0.1.0"
+dependencies = [
+ "pico-exec",
+ "pico-hal-traits",
+ "pico-pipe",
+ "pico-shell",
+ "pico-tools",
+ "pico-vfs",
+]
 
 [[package]]
 name = "pico-net-svc"
@@ -48,20 +59,39 @@ dependencies = [
 [[package]]
 name = "pico-shell"
 version = "0.1.0"
+dependencies = [
+ "pico-exec",
+ "pico-hal-traits",
+ "pico-pipe",
+ "pico-vfs",
+]
 
 [[package]]
 name = "pico-sim"
 version = "0.1.0"
+dependencies = [
+ "pico-hal-traits",
+ "pico-kernel",
+ "pico-vfs",
+]
 
 [[package]]
 name = "pico-tools"
 version = "0.1.0"
+dependencies = [
+ "pico-exec",
+ "pico-hal-traits",
+ "pico-pipe",
+ "pico-shell",
+ "pico-vfs",
+]
 
 [[package]]
 name = "pico-vfs"
 version = "0.1.0"
 dependencies = [
  "pico-exec",
+ "pico-flashfs",
  "pico-hal-traits",
 ]
 

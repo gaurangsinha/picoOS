@@ -17,7 +17,7 @@ Goal: Build the power-loss-safe `pico-flashfs` from scratch, mount persistent `/
   - **Scope:** Implement sector garbage collection (GC) using the 1 reserved spare sector, copying live records with bumped `seq` numbers before erasing the oldest sector, plus an exhaustive fault-injection `MockFlash` test harness that aborts writes/erases at arbitrary byte offsets.
   - **Measurable Outcome:** Host stress test overwrites files across 50+ full-flash cycles triggering multiple GC rotations and injects power loss at every page boundary during write and GC without losing any previously committed file; `cargo xtask mcdc -p pico-flashfs` passes at `100.00%`.
 
-- [ ] **P2-04: Mount `/etc` in VFS & Factory-Reset Flow (`pico-vfs`)**
+- [x] **P2-04: Mount `/etc` in VFS & Factory-Reset Flow (`pico-vfs`)**
   - **Dependencies:** P1-05, P2-03
   - **Scope:** Mount `pico-flashfs` at `/etc` in `pico-vfs`, report flash utilization in `/dev/sys/mem`, and implement `echo factory-reset > /dev/sys/reboot` (and `SysControl::factory_reset`) to cleanly erase `/etc` before rebooting.
   - **Measurable Outcome:** VFS tests persist files in `/etc`, remount a fresh `PicoKernel` over the same `MockFlash` verifying persistence, and verify `factory-reset` wipes `/etc` completely; `cargo xtask mcdc -p pico-vfs` passes at `100.00%`.

@@ -151,10 +151,13 @@ impl CatTask {
 
             if self.fh.is_none() && self.paths_len > 0 {
                 let path = self.next_path();
-                match env
-                    .vfs
-                    .open(env.env.cwd(), path, OpenFlags::Read, env.etc.as_deref_mut())
-                {
+                match env.vfs.open_with_flash(
+                    env.env.cwd(),
+                    path,
+                    OpenFlags::Read,
+                    env.etc.as_deref_mut(),
+                    env.dev.hal.flash_mut(),
+                ) {
                     Ok(fh) => {
                         self.path_pos += (path.len() + 1) as u8;
                         self.fh = Some(fh);
@@ -245,10 +248,13 @@ impl TeeTask {
                         OpenFlags::WriteTruncate
                     };
                     let target = path_str(path, *path_len);
-                    match env
-                        .vfs
-                        .open(env.env.cwd(), target, flags, env.etc.as_deref_mut())
-                    {
+                    match env.vfs.open_with_flash(
+                        env.env.cwd(),
+                        target,
+                        flags,
+                        env.etc.as_deref_mut(),
+                        env.dev.hal.flash_mut(),
+                    ) {
                         Ok(fh) => {
                             *self = Self::Run {
                                 fh,
@@ -370,10 +376,13 @@ impl HeadTask {
         if !self.opened && self.path_len > 0 {
             self.opened = true;
             let p = path_str(&self.path, self.path_len);
-            match env
-                .vfs
-                .open(env.env.cwd(), p, OpenFlags::Read, env.etc.as_deref_mut())
-            {
+            match env.vfs.open_with_flash(
+                env.env.cwd(),
+                p,
+                OpenFlags::Read,
+                env.etc.as_deref_mut(),
+                env.dev.hal.flash_mut(),
+            ) {
                 Ok(fh) => self.fh = Some(fh),
                 Err(e) => return fail_vfs(io, env, cx, e),
             }
@@ -501,11 +510,12 @@ impl TailTask {
                 } => {
                     let fh = if *path_len > 0 {
                         let p = path_str(path, *path_len);
-                        match env.vfs.open(
+                        match env.vfs.open_with_flash(
                             env.env.cwd(),
                             p,
                             OpenFlags::Read,
                             env.etc.as_deref_mut(),
+                            env.dev.hal.flash_mut(),
                         ) {
                             Ok(fh) => Some(fh),
                             Err(e) => return fail_vfs(io, env, cx, e),

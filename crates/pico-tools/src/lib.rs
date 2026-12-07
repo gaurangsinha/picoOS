@@ -260,19 +260,45 @@ mod tests {
         }
     }
 
-    struct MockFlash;
+    struct MockFlash {
+        data: Vec<u8>,
+        fail_erase: bool,
+    }
+    impl MockFlash {
+        fn empty() -> Self {
+            Self {
+                data: Vec::new(),
+                fail_erase: false,
+            }
+        }
+    }
     impl FlashDevice for MockFlash {
         fn total_size(&self) -> usize {
-            0
+            self.data.len()
         }
-        fn read(&self, _off: usize, _buf: &mut [u8]) -> Result<(), HalError> {
-            Err(HalError::NotSupported)
+        fn read(&self, offset: usize, buf: &mut [u8]) -> Result<(), HalError> {
+            pico_hal_traits::validate_flash_read(offset, buf.len(), self.data.len())?;
+            buf.copy_from_slice(&self.data[offset..offset + buf.len()]);
+            Ok(())
         }
-        fn program_page(&mut self, _off: usize, _data: &[u8]) -> Result<(), HalError> {
-            Err(HalError::NotSupported)
+        fn program_page(&mut self, offset: usize, data: &[u8]) -> Result<(), HalError> {
+            pico_hal_traits::validate_flash_program(offset, data.len(), self.data.len())?;
+            for (d, &s) in self.data[offset..offset + data.len()]
+                .iter_mut()
+                .zip(data.iter())
+            {
+                *d &= s;
+            }
+            Ok(())
         }
-        fn erase_sector(&mut self, _off: usize) -> Result<(), HalError> {
-            Err(HalError::NotSupported)
+        fn erase_sector(&mut self, offset: usize) -> Result<(), HalError> {
+            if self.fail_erase {
+                return Err(HalError::IoError);
+            }
+            pico_hal_traits::validate_flash_erase(offset, self.data.len())?;
+            self.data[offset..offset + pico_hal_traits::FLASH_SECTOR_SIZE]
+                .fill(pico_hal_traits::FLASH_ERASED_BYTE);
+            Ok(())
         }
     }
 
@@ -389,7 +415,7 @@ mod tests {
                 },
                 pwm: MockPwm,
                 adc: MockAdc,
-                flash: MockFlash,
+                flash: MockFlash::empty(),
                 console: MockConsole {
                     read_pending: false,
                     read_err: false,
@@ -1379,6 +1405,67 @@ mod tests {
             1
         );
         hal.sys.fail_reboot = false;
+
+        // Mounted flashfs: `free` reports live flash sectors and `reboot factory-reset` wipes /etc
+        let mut fl_hal = MockHal::new();
+        fl_hal.flash.data =
+            std::vec![pico_hal_traits::FLASH_ERASED_BYTE; pico_hal_traits::FLASH_SECTOR_SIZE * 4];
+        let mut fl_vfs = Vfs::new(TOOL_NAMES);
+        fl_vfs.mount_etc(&mut fl_hal.flash).unwrap();
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut fl_vfs,
+                &mut fl_hal,
+                &timers,
+                &pipes,
+                "echo hi > /etc/keep"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        let (fc, fout) = run_cmd(
+            &mut shell,
+            &mut fl_vfs,
+            &mut fl_hal,
+            &timers,
+            &pipes,
+            "free",
+        )
+        .unwrap();
+        assert_eq!(fc, 0);
+        assert!(fout.contains("flash: 1/4 sectors"), "fout={fout}");
+        fl_hal.flash.fail_erase = true;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut fl_vfs,
+                &mut fl_hal,
+                &timers,
+                &pipes,
+                "reboot factory-reset"
+            )
+            .unwrap()
+            .0,
+            1
+        );
+        fl_hal.flash.fail_erase = false;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut fl_vfs,
+                &mut fl_hal,
+                &timers,
+                &pipes,
+                "reboot factory-reset"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        assert_eq!(fl_hal.sys.reboot_mode, Some(RebootMode::FactoryReset));
+        assert!(fl_vfs.stat("/", "/etc/keep", None).is_err());
 
         // sleep + jobs + kill + Ctrl-C on_cancel
         assert_eq!(

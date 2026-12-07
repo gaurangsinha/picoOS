@@ -4,7 +4,7 @@ use pico_exec::TimerQueue;
 use pico_hal_traits::{
     is_reserved_cyw43_pin, validate_pwm_channel, validate_pwm_duty, validate_pwm_freq, AdcBank,
     AdcChannel, Clock, ConsoleIo, GpioBank, GpioLevel, GpioMode, GpioPin, HalBundle, NetControl,
-    PwmBank, RebootMode, SysControl, WifiCommand, WifiState, MAX_USER_GPIO_PIN, PWM_MAX_CHANNEL,
+    PwmBank, SysControl, WifiCommand, WifiState, MAX_USER_GPIO_PIN, PWM_MAX_CHANNEL,
 };
 
 use crate::text::{
@@ -283,12 +283,14 @@ pub(crate) struct StreamCursor<'a> {
     pub pending_len: &'a mut usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn poll_read_dev<H: HalBundle>(
     route: DevRoute,
     offset: &mut usize,
     cursor: StreamCursor<'_>,
     dst: &mut [u8],
     ctx: &mut DevContext<'_, H>,
+    etc_sectors: Option<(usize, usize)>,
     tick: &mut TickState,
     cx: &mut Context<'_>,
 ) -> Poll<Result<usize, VfsError>> {
@@ -326,7 +328,7 @@ pub(crate) fn poll_read_dev<H: HalBundle>(
         }
         other => {
             let mut tb = TextBuf::<160>::new();
-            if let Err(err) = format_single_shot(other, &mut tb, ctx) {
+            if let Err(err) = format_single_shot(other, &mut tb, ctx, etc_sectors) {
                 return Poll::Ready(Err(err));
             }
             let n = copy_from_offset(tb.as_bytes(), *offset, dst);
@@ -424,6 +426,7 @@ fn format_single_shot<H: HalBundle>(
     route: DevRoute,
     tb: &mut TextBuf<160>,
     ctx: &mut DevContext<'_, H>,
+    etc_sectors: Option<(usize, usize)>,
 ) -> Result<(), VfsError> {
     match route {
         DevRoute::GpioMode(pin) => {
@@ -496,10 +499,12 @@ fn format_single_shot<H: HalBundle>(
             let _ = tb.push_u64(stats.tmp_bytes_used as u64);
             let _ = tb.push_byte(b'/');
             let _ = tb.push_u64(stats.tmp_bytes_cap as u64);
+            let (flash_used, flash_cap) =
+                etc_sectors.unwrap_or((stats.flash_sectors_used, stats.flash_sectors_cap));
             let _ = tb.push_str(" flash=");
-            let _ = tb.push_u64(stats.flash_sectors_used as u64);
+            let _ = tb.push_u64(flash_used as u64);
             let _ = tb.push_byte(b'/');
-            let _ = tb.push_u64(stats.flash_sectors_cap as u64);
+            let _ = tb.push_u64(flash_cap as u64);
         }
     }
     let _ = tb.push_byte(b'\n');
@@ -579,15 +584,10 @@ fn write_control_text<H: HalBundle>(
             tick.next_tick_us = Some(now.saturating_add(period_ms.saturating_mul(1_000)));
             Ok(())
         }
-        DevRoute::NetWifiCtl => {
+        _ => {
+            // Remaining writable control node is NetWifiCtl (SysReboot handled in Vfs::poll_write).
             let cmd = WifiCommand::parse(text)?;
             ctx.hal.net_mut().wifi_ctl(cmd)?;
-            Ok(())
-        }
-        _ => {
-            // Remaining writable control node is SysReboot.
-            let mode = RebootMode::parse(text)?;
-            ctx.hal.sys_mut().request_reboot(mode)?;
             Ok(())
         }
     }

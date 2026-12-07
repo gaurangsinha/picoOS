@@ -2,6 +2,7 @@
 #![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
 
 pub mod devfs;
+pub mod etc_flash;
 pub mod path;
 pub mod ramfs;
 pub mod text;
@@ -10,13 +11,16 @@ pub mod types;
 use core::future::poll_fn;
 use core::task::{Context, Poll};
 
-use pico_hal_traits::HalBundle;
+use pico_flashfs::FlashFs;
+use pico_hal_traits::{FlashDevice, HalBundle, RebootMode, SysControl};
 
 use devfs::{
     copy_from_offset, list_dev, poll_read_dev, poll_write_dev, resolve_dev, stat_dev, DevRoute,
     StreamCursor,
 };
 pub use devfs::{DevContext, TickState};
+use etc_flash::{list_flashfs, stat_flashfs, DynFlashMut};
+pub use etc_flash::{map_flashfs_err, FlashMount};
 pub use path::{normalize_path, VfsPath};
 pub use ramfs::{RamFs, TMP_BLOCK_SIZE, TMP_MAX_BYTES, TMP_MAX_NODES, TMP_NUM_BLOCKS};
 pub use text::{
@@ -81,6 +85,7 @@ enum MountRoute<'a> {
 /// Top-level unified VFS router mounting `/bin`, `/tmp`, `/etc`, and `/dev`.
 pub struct Vfs {
     tmp: RamFs,
+    etc_flash: Option<FlashFs>,
     bin_tools: &'static [&'static str],
     handles: [OpenHandleSlot; MAX_OPEN_FILES],
     tick: TickState,
@@ -109,10 +114,47 @@ impl Vfs {
         };
         Self {
             tmp: RamFs::new(),
+            etc_flash: None,
             bin_tools,
             handles: [empty_slot; MAX_OPEN_FILES],
             tick: TickState::new(),
         }
+    }
+
+    /// Mounts (or formats if unformatted) persistent [`FlashFs`] at `/etc`.
+    pub fn mount_etc<F: FlashDevice>(&mut self, flash: &mut F) -> Result<(), VfsError> {
+        self.mount_etc_dyn(flash)
+    }
+
+    fn mount_etc_dyn(&mut self, flash: &mut dyn FlashDevice) -> Result<(), VfsError> {
+        let mut df = DynFlashMut(flash);
+        let fs = FlashFs::mount_or_format(&mut df).map_err(map_flashfs_err)?;
+        self.etc_flash = Some(fs);
+        Ok(())
+    }
+
+    /// Returns `(active_sectors, total_sectors)` when `/etc` is backed by [`FlashFs`].
+    pub fn etc_sector_usage(&self) -> Option<(usize, usize)> {
+        self.etc_flash.as_ref().map(FlashFs::sector_usage)
+    }
+
+    /// Closes open `/etc` handles and erases the persistent `/etc` flash volume cleanly.
+    pub fn factory_reset_etc<F: FlashDevice>(&mut self, flash: &mut F) -> Result<(), VfsError> {
+        self.factory_reset_etc_dyn(flash)
+    }
+
+    fn factory_reset_etc_dyn(&mut self, flash: &mut dyn FlashDevice) -> Result<(), VfsError> {
+        for slot in &mut self.handles {
+            if slot.active && slot.mount == HandleMount::Etc {
+                slot.active = false;
+                slot.offset = 0;
+            }
+        }
+        if let Some(ref mut ffs) = self.etc_flash {
+            let mut df = DynFlashMut(flash);
+            ffs.erase_all(&mut df).map_err(map_flashfs_err)?;
+        }
+        Ok(())
     }
 
     /// Returns `(used_bytes, total_bytes)` for the `/tmp` in-RAM filesystem.
@@ -134,13 +176,16 @@ impl Vfs {
             MountRoute::Tmp(rel) => self.tmp.stat(rel),
             MountRoute::Etc(rel) => match etc {
                 Some(fs) => fs.stat(rel),
-                None => {
-                    if rel.is_empty() {
-                        Ok(dir_stat())
-                    } else {
-                        Err(VfsError::NotFound)
+                None => match &self.etc_flash {
+                    Some(ffs) => stat_flashfs(ffs, rel),
+                    None => {
+                        if rel.is_empty() {
+                            Ok(dir_stat())
+                        } else {
+                            Err(VfsError::NotFound)
+                        }
                     }
-                }
+                },
             },
             MountRoute::Dev(rel) => stat_dev(rel),
         }
@@ -178,13 +223,16 @@ impl Vfs {
             MountRoute::Tmp(rel) => self.tmp.list(rel, sink),
             MountRoute::Etc(rel) => match etc {
                 Some(fs) => fs.list(rel, sink),
-                None => {
-                    if rel.is_empty() {
-                        Ok(())
-                    } else {
-                        Err(VfsError::NotFound)
+                None => match &self.etc_flash {
+                    Some(ffs) => list_flashfs(ffs, rel, sink),
+                    None => {
+                        if rel.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(VfsError::NotFound)
+                        }
                     }
-                }
+                },
             },
             MountRoute::Dev(rel) => list_dev(rel, sink),
         }
@@ -197,23 +245,40 @@ impl Vfs {
         path: &str,
         etc: Option<&mut (dyn MountFs + 'm)>,
     ) -> Result<(), VfsError> {
+        self.mkdir_inner(cwd, path, etc, None)
+    }
+
+    /// Creates directory `path`, falling back to mounted persistent [`FlashFs`] for `/etc`.
+    pub fn mkdir_with_flash<'m, F: FlashDevice>(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        etc: Option<&mut (dyn MountFs + 'm)>,
+        flash: &mut F,
+    ) -> Result<(), VfsError> {
+        self.mkdir_inner(cwd, path, etc, Some(flash))
+    }
+
+    fn mkdir_inner<'m>(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        etc: Option<&mut (dyn MountFs + 'm)>,
+        flash: Option<&mut dyn FlashDevice>,
+    ) -> Result<(), VfsError> {
         let norm = normalize_path(cwd, path)?;
         match route_path(norm.as_str())? {
-            MountRoute::Tmp(rel) => {
-                if rel.is_empty() {
-                    return Err(VfsError::AlreadyExists);
+            MountRoute::Tmp(rel) => mkdir_on_mount(&mut self.tmp, rel),
+            MountRoute::Etc(rel) => {
+                if let Some(fs) = etc {
+                    return mkdir_on_mount(fs, rel);
                 }
-                self.tmp.mkdir(rel)
+                if let (Some(ffs), Some(fl)) = (&mut self.etc_flash, flash) {
+                    let mut fm = FlashMount::new(ffs, fl);
+                    return mkdir_on_mount(&mut fm, rel);
+                }
+                Err(VfsError::PermissionDenied)
             }
-            MountRoute::Etc(rel) => match etc {
-                Some(fs) => {
-                    if rel.is_empty() {
-                        return Err(VfsError::AlreadyExists);
-                    }
-                    fs.mkdir(rel)
-                }
-                None => Err(VfsError::PermissionDenied),
-            },
             MountRoute::Root | MountRoute::Bin(_) | MountRoute::Dev(_) => {
                 Err(VfsError::PermissionDenied)
             }
@@ -227,13 +292,40 @@ impl Vfs {
         path: &str,
         etc: Option<&mut (dyn MountFs + 'm)>,
     ) -> Result<(), VfsError> {
+        self.remove_inner(cwd, path, etc, None)
+    }
+
+    /// Removes a file or empty directory, falling back to mounted persistent [`FlashFs`] for `/etc`.
+    pub fn remove_with_flash<'m, F: FlashDevice>(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        etc: Option<&mut (dyn MountFs + 'm)>,
+        flash: &mut F,
+    ) -> Result<(), VfsError> {
+        self.remove_inner(cwd, path, etc, Some(flash))
+    }
+
+    fn remove_inner<'m>(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        etc: Option<&mut (dyn MountFs + 'm)>,
+        flash: Option<&mut dyn FlashDevice>,
+    ) -> Result<(), VfsError> {
         let norm = normalize_path(cwd, path)?;
         match route_path(norm.as_str())? {
             MountRoute::Tmp(rel) => self.tmp.remove(rel),
-            MountRoute::Etc(rel) => match etc {
-                Some(fs) => fs.remove(rel),
-                None => Err(VfsError::PermissionDenied),
-            },
+            MountRoute::Etc(rel) => {
+                if let Some(fs) = etc {
+                    return fs.remove(rel);
+                }
+                if let (Some(ffs), Some(fl)) = (&mut self.etc_flash, flash) {
+                    let mut fm = FlashMount::new(ffs, fl);
+                    return fm.remove(rel);
+                }
+                Err(VfsError::PermissionDenied)
+            }
             MountRoute::Root | MountRoute::Bin(_) | MountRoute::Dev(_) => {
                 Err(VfsError::PermissionDenied)
             }
@@ -247,6 +339,29 @@ impl Vfs {
         path: &str,
         flags: OpenFlags,
         etc: Option<&mut (dyn MountFs + 'm)>,
+    ) -> Result<FileHandle, VfsError> {
+        self.open_inner(cwd, path, flags, etc, None)
+    }
+
+    /// Opens a file or device handle, falling back to mounted persistent [`FlashFs`] for `/etc`.
+    pub fn open_with_flash<'m, F: FlashDevice>(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        flags: OpenFlags,
+        etc: Option<&mut (dyn MountFs + 'm)>,
+        flash: &mut F,
+    ) -> Result<FileHandle, VfsError> {
+        self.open_inner(cwd, path, flags, etc, Some(flash))
+    }
+
+    fn open_inner<'m>(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        flags: OpenFlags,
+        etc: Option<&mut (dyn MountFs + 'm)>,
+        flash: Option<&mut dyn FlashDevice>,
     ) -> Result<FileHandle, VfsError> {
         let norm = normalize_path(cwd, path)?;
         let (mount, dev_route, rel_str) = match route_path(norm.as_str())? {
@@ -266,10 +381,14 @@ impl Vfs {
                 (HandleMount::Tmp, DevRoute::DevRoot, rel)
             }
             MountRoute::Etc(rel) => {
-                let Some(fs) = etc else {
+                if let Some(fs) = etc {
+                    prepare_mount_open(fs, rel, flags)?;
+                } else if let (Some(ffs), Some(fl)) = (&mut self.etc_flash, flash) {
+                    let mut fm = FlashMount::new(ffs, fl);
+                    prepare_mount_open(&mut fm, rel, flags)?;
+                } else {
                     return Err(VfsError::NotFound);
-                };
-                prepare_mount_open(fs, rel, flags)?;
+                }
                 (HandleMount::Etc, DevRoute::DevRoot, rel)
             }
             MountRoute::Dev(rel) => {
@@ -337,6 +456,7 @@ impl Vfs {
                 cursor,
                 dst,
                 dev,
+                self.etc_sector_usage(),
                 &mut self.tick,
                 cx,
             );
@@ -353,12 +473,19 @@ impl Vfs {
                 Err(e) => return Poll::Ready(Err(e)),
             },
             _ => {
-                let Some(fs) = etc else {
+                if let Some(fs) = etc {
+                    match fs.read_at(rel, slot.offset, dst) {
+                        Ok(n) => n,
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
+                } else if let Some(ref ffs) = self.etc_flash {
+                    let df = DynFlashMut(dev.hal.flash_mut());
+                    match ffs.read_at(&df, rel, slot.offset, dst) {
+                        Ok(n) => n,
+                        Err(e) => return Poll::Ready(Err(map_flashfs_err(e))),
+                    }
+                } else {
                     return Poll::Ready(Err(VfsError::NotFound));
-                };
-                match fs.read_at(rel, slot.offset, dst) {
-                    Ok(n) => n,
-                    Err(e) => return Poll::Ready(Err(e)),
                 }
             }
         };
@@ -394,16 +521,49 @@ impl Vfs {
             return Poll::Ready(Err(VfsError::PermissionDenied));
         }
         if slot.mount == HandleMount::Dev {
+            if slot.dev_route == DevRoute::SysReboot {
+                let Ok(text) = core::str::from_utf8(src) else {
+                    return Poll::Ready(Err(VfsError::InvalidInput));
+                };
+                let mode = match RebootMode::parse(text) {
+                    Ok(m) => m,
+                    Err(e) => return Poll::Ready(Err(VfsError::from(e))),
+                };
+                if mode == RebootMode::FactoryReset {
+                    if let Err(e) = self.factory_reset_etc(dev.hal.flash_mut()) {
+                        return Poll::Ready(Err(e));
+                    }
+                    return Poll::Ready(
+                        dev.hal
+                            .sys_mut()
+                            .factory_reset()
+                            .map(|()| src.len())
+                            .map_err(VfsError::from),
+                    );
+                }
+                return Poll::Ready(
+                    dev.hal
+                        .sys_mut()
+                        .request_reboot(mode)
+                        .map(|()| src.len())
+                        .map_err(VfsError::from),
+                );
+            }
             return poll_write_dev(slot.dev_route, src, dev, &mut self.tick, cx);
         }
 
         let is_append = slot.flags == OpenFlags::WriteAppend;
         let rel = slot.rel_str();
         let res = if slot.mount == HandleMount::Etc {
-            let Some(fs) = etc else {
-                return Poll::Ready(Err(VfsError::NotFound));
-            };
-            fs.write_at(rel, slot.offset, src, false, is_append)
+            if let Some(fs) = etc {
+                fs.write_at(rel, slot.offset, src, false, is_append)
+            } else if let Some(ref mut ffs) = self.etc_flash {
+                let mut df = DynFlashMut(dev.hal.flash_mut());
+                ffs.write_at(&mut df, rel, slot.offset, src, false, is_append)
+                    .map_err(map_flashfs_err)
+            } else {
+                Err(VfsError::NotFound)
+            }
         } else {
             self.tmp.write_at(rel, slot.offset, src, false, is_append)
         };
@@ -490,6 +650,13 @@ impl Vfs {
             }
         }
     }
+}
+
+fn mkdir_on_mount(fs: &mut dyn MountFs, rel: &str) -> Result<(), VfsError> {
+    if rel.is_empty() {
+        return Err(VfsError::AlreadyExists);
+    }
+    fs.mkdir(rel)
 }
 
 fn prepare_mount_open(fs: &mut dyn MountFs, rel: &str, flags: OpenFlags) -> Result<(), VfsError> {
@@ -781,18 +948,56 @@ mod tests {
         }
     }
 
-    struct MockFlash;
+    struct MockFlash {
+        data: Vec<u8>,
+        fail_erase: bool,
+        fail_program: bool,
+    }
+    impl MockFlash {
+        fn empty() -> Self {
+            Self {
+                data: Vec::new(),
+                fail_erase: false,
+                fail_program: false,
+            }
+        }
+        fn with_sectors(sectors: usize) -> Self {
+            Self {
+                data: std::vec![pico_hal_traits::FLASH_ERASED_BYTE; sectors * pico_hal_traits::FLASH_SECTOR_SIZE],
+                fail_erase: false,
+                fail_program: false,
+            }
+        }
+    }
     impl FlashDevice for MockFlash {
         fn total_size(&self) -> usize {
-            0
+            self.data.len()
         }
-        fn read(&self, _offset: usize, _buf: &mut [u8]) -> Result<(), HalError> {
+        fn read(&self, offset: usize, buf: &mut [u8]) -> Result<(), HalError> {
+            pico_hal_traits::validate_flash_read(offset, buf.len(), self.data.len())?;
+            buf.copy_from_slice(&self.data[offset..offset + buf.len()]);
             Ok(())
         }
-        fn program_page(&mut self, _offset: usize, _data: &[u8]) -> Result<(), HalError> {
+        fn program_page(&mut self, offset: usize, data: &[u8]) -> Result<(), HalError> {
+            if self.fail_program {
+                return Err(HalError::IoError);
+            }
+            pico_hal_traits::validate_flash_program(offset, data.len(), self.data.len())?;
+            for (d, &s) in self.data[offset..offset + data.len()]
+                .iter_mut()
+                .zip(data.iter())
+            {
+                *d &= s;
+            }
             Ok(())
         }
-        fn erase_sector(&mut self, _offset: usize) -> Result<(), HalError> {
+        fn erase_sector(&mut self, offset: usize) -> Result<(), HalError> {
+            if self.fail_erase {
+                return Err(HalError::IoError);
+            }
+            pico_hal_traits::validate_flash_erase(offset, self.data.len())?;
+            self.data[offset..offset + pico_hal_traits::FLASH_SECTOR_SIZE]
+                .fill(pico_hal_traits::FLASH_ERASED_BYTE);
             Ok(())
         }
     }
@@ -927,7 +1132,7 @@ mod tests {
                     temp: 243,
                     fail: false,
                 },
-                flash: MockFlash,
+                flash: MockFlash::empty(),
                 console: MockConsole::new(),
                 entropy: MockEntropy,
                 sys: MockSys {
@@ -2378,5 +2583,319 @@ mod tests {
             ),
             Poll::Ready(Err(VfsError::Busy))
         );
+    }
+
+    #[test]
+    fn mounted_etc_flashfs_persistence_and_factory_reset() {
+        use pico_flashfs::FlashFsError;
+
+        let all_errs = [
+            (FlashFsError::NotFound, VfsError::NotFound),
+            (FlashFsError::Unformatted, VfsError::NotFound),
+            (FlashFsError::Erased, VfsError::NotFound),
+            (FlashFsError::AlreadyExists, VfsError::AlreadyExists),
+            (FlashFsError::NotADirectory, VfsError::NotDirectory),
+            (FlashFsError::IsADirectory, VfsError::IsDirectory),
+            (FlashFsError::DirectoryNotEmpty, VfsError::NotEmpty),
+            (FlashFsError::NoSpace, VfsError::NoSpace),
+            (FlashFsError::InvalidPath, VfsError::InvalidInput),
+            (FlashFsError::InvalidLength, VfsError::InvalidInput),
+            (FlashFsError::BufferTooSmall, VfsError::InvalidInput),
+            (FlashFsError::Hal(HalError::Busy), VfsError::Busy),
+            (FlashFsError::InvalidMagic, VfsError::IoError),
+            (FlashFsError::CorruptCrc, VfsError::IoError),
+            (FlashFsError::InvalidKind, VfsError::IoError),
+        ];
+        for (fe, ve) in all_errs {
+            assert_eq!(map_flashfs_err(fe), ve);
+        }
+
+        // Mounting 0-sector flash fails cleanly; factory_reset_etc when unmounted is a no-op.
+        let mut vfs = Vfs::new(&["cat"]);
+        let mut bad_flash = MockFlash::empty();
+        assert_eq!(
+            vfs.mount_etc(&mut bad_flash).unwrap_err(),
+            VfsError::InvalidInput
+        );
+        vfs.factory_reset_etc(&mut bad_flash).unwrap();
+
+        // Mount 4-sector flash at /etc and test FlashMount trait + Vfs *_with_flash paths
+        let mut hal = MockHal::new();
+        hal.flash = MockFlash::with_sectors(4);
+        let mut fl_unmounted = MockFlash::with_sectors(4);
+        assert_eq!(
+            vfs.open_with_flash("/", "/etc/nope", OpenFlags::Read, None, &mut fl_unmounted)
+                .unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.mkdir_with_flash("/", "/etc/nope", None, &mut fl_unmounted)
+                .unwrap_err(),
+            VfsError::PermissionDenied
+        );
+        assert_eq!(
+            vfs.remove_with_flash("/", "/etc/nope", None, &mut fl_unmounted)
+                .unwrap_err(),
+            VfsError::PermissionDenied
+        );
+
+        vfs.mount_etc(&mut hal.flash).unwrap();
+        assert_eq!(vfs.etc_sector_usage(), Some((1, 4)));
+
+        // Calls without passing flash fall back to NotFound/PermissionDenied for open/mkdir/remove
+        assert_eq!(
+            vfs.open("/", "/etc/a", OpenFlags::WriteTruncate, None)
+                .unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(
+            vfs.mkdir("/", "/etc/d", None).unwrap_err(),
+            VfsError::PermissionDenied
+        );
+        assert_eq!(
+            vfs.remove("/", "/etc/d", None).unwrap_err(),
+            VfsError::PermissionDenied
+        );
+
+        // mkdir / write / read / list / stat / remove via *_with_flash
+        vfs.mkdir_with_flash("/", "/etc/www", None, &mut hal.flash)
+            .unwrap();
+        let hw = vfs
+            .open_with_flash(
+                "/",
+                "/etc/www/index.html",
+                OpenFlags::WriteTruncate,
+                None,
+                &mut hal.flash,
+            )
+            .unwrap();
+        let timers = TimerQueue::new();
+        let mut dev = DevContext {
+            hal: &mut hal,
+            timers: &timers,
+            jobs_text: "",
+        };
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert_eq!(
+            vfs.poll_write(hw, b"hi!", None, &mut dev, &mut cx),
+            Poll::Ready(Ok(3))
+        );
+        vfs.close(hw).unwrap();
+
+        let st = vfs.stat("/", "/etc/www/index.html", None).unwrap();
+        assert_eq!(st.kind, NodeKind::File);
+        assert_eq!(st.size, 3);
+        let st_root = vfs.stat("/", "/etc", None).unwrap();
+        assert_eq!(st_root.kind, NodeKind::Directory);
+
+        let mut dir_entries: ArrayDirSink<4> = ArrayDirSink::new();
+        vfs.list("/", "/etc/www", None, &mut dir_entries).unwrap();
+        assert_eq!(dir_entries.len(), 1);
+        assert_eq!(dir_entries.entries()[0].name(), "index.html");
+
+        // DirSink overflow pushes error back cleanly via list_flashfs
+        let mut tiny_sink: ArrayDirSink<0> = ArrayDirSink::new();
+        assert_eq!(
+            vfs.list("/", "/etc", None, &mut tiny_sink).unwrap_err(),
+            VfsError::NoSpace
+        );
+        // Non-existent /etc subdirectory exercises list_flashfs error mapping
+        let mut big_sink: ArrayDirSink<4> = ArrayDirSink::new();
+        assert_eq!(
+            vfs.list("/", "/etc/no_such_dir", None, &mut big_sink)
+                .unwrap_err(),
+            VfsError::NotFound
+        );
+
+        // /dev/sys/mem reports live flash sectors when /etc is mounted
+        let mem = read_to_string(&mut vfs, "/dev/sys/mem", None, &mut dev);
+        assert!(mem.ends_with("flash=1/4\n"), "got: {mem}");
+
+        // Exercise FlashMount trait methods directly via a second FlashFs handle
+        let mut fm_flash = MockFlash::with_sectors(4);
+        let mut fm_fs = pico_flashfs::FlashFs::format(&mut fm_flash).unwrap();
+        {
+            let mut fm = FlashMount::new(&mut fm_fs, &mut fm_flash);
+            fm.mkdir("d").unwrap();
+            assert_eq!(fm.stat("d").unwrap().kind, NodeKind::Directory);
+            assert_eq!(fm.write_at("d/f", 0, b"xyz", true, false), Ok(3));
+            let mut out = [0u8; 8];
+            assert_eq!(fm.read_at("d/f", 0, &mut out), Ok(3));
+            let mut ds: ArrayDirSink<4> = ArrayDirSink::new();
+            fm.list("d", &mut ds).unwrap();
+            assert!(fm.usage_bytes().0 > 0);
+            fm.remove("d/f").unwrap();
+            fm.remove("d").unwrap();
+
+            // Filename > MAX_NAME_LEN returns InvalidInput on list_flashfs
+            let long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            fm.write_at(long_name, 0, b"", true, false).unwrap();
+            let mut long_sink: ArrayDirSink<4> = ArrayDirSink::new();
+            assert_eq!(
+                fm.list("", &mut long_sink).unwrap_err(),
+                VfsError::InvalidInput
+            );
+            fm.remove(long_name).unwrap();
+        }
+
+        // Open handle to /etc file remains valid across remount, then gets closed & wiped on factory-reset
+        let h_read = vfs
+            .open_with_flash(
+                "/",
+                "/etc/www/index.html",
+                OpenFlags::Read,
+                None,
+                &mut dev.hal.flash,
+            )
+            .unwrap();
+        let mut rbuf = [0u8; 8];
+        assert_eq!(
+            vfs.poll_read(h_read, &mut rbuf, None, &mut dev, &mut cx),
+            Poll::Ready(Ok(3))
+        );
+        assert_eq!(&rbuf[..3], b"hi!");
+
+        // Poll read/write error propagation on mounted flash
+        dev.hal.flash.fail_program = true;
+        assert_eq!(
+            vfs.poll_write(h_read, b"x", None, &mut dev, &mut cx),
+            Poll::Ready(Err(VfsError::PermissionDenied))
+        );
+        let hw2 = vfs
+            .open_with_flash(
+                "/",
+                "/etc/f",
+                OpenFlags::WriteAppend,
+                None,
+                &mut dev.hal.flash,
+            )
+            .unwrap_err();
+        assert_eq!(hw2, VfsError::IoError);
+        dev.hal.flash.fail_program = false;
+        let hw3 = vfs
+            .open_with_flash(
+                "/",
+                "/etc/f2",
+                OpenFlags::WriteTruncate,
+                None,
+                &mut dev.hal.flash,
+            )
+            .unwrap();
+        dev.hal.flash.fail_program = true;
+        assert_eq!(
+            vfs.poll_write(hw3, b"fail", None, &mut dev, &mut cx),
+            Poll::Ready(Err(VfsError::IoError))
+        );
+        dev.hal.flash.fail_program = false;
+        vfs.close(hw3).unwrap();
+
+        let h_bad_read = vfs
+            .open_with_flash(
+                "/",
+                "/etc/no_such_file",
+                OpenFlags::Read,
+                None,
+                &mut dev.hal.flash,
+            )
+            .unwrap_err();
+        assert_eq!(h_bad_read, VfsError::NotFound);
+        assert_eq!(
+            vfs.poll_read(h_read, &mut rbuf, None, &mut dev, &mut cx),
+            Poll::Ready(Ok(0))
+        );
+        // Trigger read error inside poll_read on mounted flash by truncating/failing erase/etc. — remove file via remove_with_flash
+        vfs.close(h_read).unwrap();
+        vfs.mkdir_with_flash("/", "/etc/sub", None, &mut dev.hal.flash)
+            .unwrap();
+        vfs.remove_with_flash("/", "/etc/sub", None, &mut dev.hal.flash)
+            .unwrap();
+
+        // Remount fresh Vfs over same flash bytes and verify /etc/www/index.html survived
+        let mut vfs_remount = Vfs::new(&["cat"]);
+        vfs_remount.mount_etc(&mut dev.hal.flash).unwrap();
+        let h_keep = vfs_remount
+            .open_with_flash(
+                "/",
+                "/etc/www/index.html",
+                OpenFlags::Read,
+                None,
+                &mut dev.hal.flash,
+            )
+            .unwrap();
+        let h_tmp = vfs_remount
+            .open("/", "/tmp/t", OpenFlags::WriteTruncate, None)
+            .unwrap();
+        let mut rbuf2 = [0u8; 8];
+        assert_eq!(
+            vfs_remount.poll_read(h_keep, &mut rbuf2, None, &mut dev, &mut cx),
+            Poll::Ready(Ok(3))
+        );
+        assert_eq!(&rbuf2[..3], b"hi!");
+
+        // Invalid UTF-8 on /dev/sys/reboot -> InvalidInput; erase failure during factory-reset -> IoError
+        assert_eq!(
+            write_all_dev(&mut vfs_remount, "/dev/sys/reboot", &[0xFF, 0xFE], &mut dev)
+                .unwrap_err(),
+            VfsError::InvalidInput
+        );
+        dev.hal.flash.fail_erase = true;
+        assert_eq!(
+            write_all_dev(
+                &mut vfs_remount,
+                "/dev/sys/reboot",
+                b"factory-reset\n",
+                &mut dev
+            )
+            .unwrap_err(),
+            VfsError::IoError
+        );
+        dev.hal.flash.fail_erase = false;
+
+        // Clean `echo factory-reset > /dev/sys/reboot` closes h_keep, wipes /etc, leaves /tmp handle active, calls SysControl::factory_reset
+        write_all_dev(
+            &mut vfs_remount,
+            "/dev/sys/reboot",
+            b"factory-reset\n",
+            &mut dev,
+        )
+        .unwrap();
+        assert_eq!(dev.hal.sys.last_reboot, Some(RebootMode::FactoryReset));
+        assert_eq!(
+            vfs_remount.poll_read(h_keep, &mut rbuf2, None, &mut dev, &mut cx),
+            Poll::Ready(Err(VfsError::NotFound))
+        );
+        assert_eq!(
+            vfs_remount
+                .stat("/", "/etc/www/index.html", None)
+                .unwrap_err(),
+            VfsError::NotFound
+        );
+        vfs_remount.close(h_tmp).unwrap();
+
+        // Read error on flash inside poll_read after valid open (simulated via empty flash slice shrink or corrupted read?)
+        let h_empty = vfs_remount
+            .open_with_flash(
+                "/",
+                "/etc/z",
+                OpenFlags::WriteTruncate,
+                None,
+                &mut dev.hal.flash,
+            )
+            .unwrap();
+        assert_eq!(
+            vfs_remount.poll_write(h_empty, b"data", None, &mut dev, &mut cx),
+            Poll::Ready(Ok(4))
+        );
+        vfs_remount.close(h_empty).unwrap();
+        let h_r_err = vfs_remount
+            .open_with_flash("/", "/etc/z", OpenFlags::Read, None, &mut dev.hal.flash)
+            .unwrap();
+        dev.hal.flash.data.clear(); // shrink flash so read returns OutOfBounds -> InvalidInput
+        assert_eq!(
+            vfs_remount.poll_read(h_r_err, &mut rbuf2, None, &mut dev, &mut cx),
+            Poll::Ready(Err(VfsError::InvalidInput))
+        );
+        vfs_remount.close(h_r_err).unwrap();
     }
 }

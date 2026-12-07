@@ -187,20 +187,22 @@ impl CpTask {
                 } => {
                     let s_path = path_str(src, *src_len);
                     let d_path = path_str(dst, *dst_len);
-                    let src_fh = match env.vfs.open(
+                    let src_fh = match env.vfs.open_with_flash(
                         env.env.cwd(),
                         s_path,
                         OpenFlags::Read,
                         env.etc.as_deref_mut(),
+                        env.dev.hal.flash_mut(),
                     ) {
                         Ok(fh) => fh,
                         Err(e) => return fail_vfs(io, env, cx, e),
                     };
-                    let dst_fh = match env.vfs.open(
+                    let dst_fh = match env.vfs.open_with_flash(
                         env.env.cwd(),
                         d_path,
                         OpenFlags::WriteTruncate,
                         env.etc.as_deref_mut(),
+                        env.dev.hal.flash_mut(),
                     ) {
                         Ok(fh) => fh,
                         Err(e) => {
@@ -326,16 +328,23 @@ impl SimpleFsTask {
                 let target = path_str(path, *path_len);
                 match op {
                     SimpleFsOp::Mkdir => {
-                        match env.vfs.mkdir(env.env.cwd(), target, env.etc.as_deref_mut()) {
+                        match env.vfs.mkdir_with_flash(
+                            env.env.cwd(),
+                            target,
+                            env.etc.as_deref_mut(),
+                            env.dev.hal.flash_mut(),
+                        ) {
                             Ok(()) => Poll::Ready(0),
                             Err(e) => fail_vfs(io, env, cx, e),
                         }
                     }
                     SimpleFsOp::Rm => {
-                        match env
-                            .vfs
-                            .remove(env.env.cwd(), target, env.etc.as_deref_mut())
-                        {
+                        match env.vfs.remove_with_flash(
+                            env.env.cwd(),
+                            target,
+                            env.etc.as_deref_mut(),
+                            env.dev.hal.flash_mut(),
+                        ) {
                             Ok(()) => Poll::Ready(0),
                             Err(e) => fail_vfs(io, env, cx, e),
                         }

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 pico-exec = { path = "../pico-exec" }
+pico-flashfs = { path = "../pico-flashfs" }
 pico-hal-traits = { path = "../pico-hal-traits" }
 
 [lints]

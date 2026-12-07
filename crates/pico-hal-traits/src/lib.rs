@@ -357,6 +357,9 @@ pub struct MemStats {
 /// System-level reset, watchdog, and telemetry control.
 pub trait SysControl {
     fn request_reboot(&mut self, mode: RebootMode) -> Result<(), HalError>;
+    fn factory_reset(&mut self) -> Result<(), HalError> {
+        self.request_reboot(RebootMode::FactoryReset)
+    }
     fn feed_watchdog(&mut self);
     fn mem_stats(&self) -> MemStats;
 }
@@ -615,5 +618,22 @@ mod tests {
         assert_eq!(WifiCommand::Connect.as_str(), "connect");
         assert_eq!(WifiCommand::Disconnect.as_str(), "disconnect");
         assert_eq!(WifiCommand::Ap.as_str(), "ap");
+
+        struct StubSys(Option<RebootMode>);
+        impl SysControl for StubSys {
+            fn request_reboot(&mut self, mode: RebootMode) -> Result<(), HalError> {
+                self.0 = Some(mode);
+                Ok(())
+            }
+            fn feed_watchdog(&mut self) {}
+            fn mem_stats(&self) -> MemStats {
+                MemStats::default()
+            }
+        }
+        let mut stub = StubSys(None);
+        assert_eq!(stub.factory_reset(), Ok(()));
+        assert_eq!(stub.0, Some(RebootMode::FactoryReset));
+        stub.feed_watchdog();
+        assert_eq!(stub.mem_stats().tasks_cap, 0);
     }
 }

@@ -657,7 +657,7 @@ where
         vfs,
         reborrow_etc(&mut etc),
         pipes,
-        dev.timers,
+        dev,
     )?;
 
     if depth == 0 {
@@ -686,8 +686,9 @@ fn build_pipeline_run<'m, H: HalBundle, T: StageTask<H>>(
     vfs: &mut Vfs,
     mut etc: Option<&mut (dyn MountFs + 'm)>,
     pipes: &PipePool,
-    timers: &TimerQueue,
+    dev: &mut DevContext<'_, H>,
 ) -> Result<PipelineRun<T>, ShellError> {
+    let timers = dev.timers;
     let mut run = PipelineRun {
         stages: [const { None }; MAX_PIPELINE_STAGES],
         stage_count: stage_count as u8,
@@ -708,7 +709,13 @@ fn build_pipeline_run<'m, H: HalBundle, T: StageTask<H>>(
         let cur_redir = redirs.get(idx).unwrap_or(first_r);
 
         if let Some(path) = cur_redir.stdin_str() {
-            match vfs.open(cwd, path, OpenFlags::Read, reborrow_etc(&mut etc)) {
+            match vfs.open_with_flash(
+                cwd,
+                path,
+                OpenFlags::Read,
+                reborrow_etc(&mut etc),
+                dev.hal.flash_mut(),
+            ) {
                 Ok(fh) => io.input = StageInput::File(fh),
                 Err(e) => {
                     task.on_cancel(vfs, timers);
@@ -726,7 +733,13 @@ fn build_pipeline_run<'m, H: HalBundle, T: StageTask<H>>(
             } else {
                 OpenFlags::WriteTruncate
             };
-            match vfs.open(cwd, path, flags, reborrow_etc(&mut etc)) {
+            match vfs.open_with_flash(
+                cwd,
+                path,
+                flags,
+                reborrow_etc(&mut etc),
+                dev.hal.flash_mut(),
+            ) {
                 Ok(fh) => io.output = StageOutput::File(fh),
                 Err(e) => {
                     task.on_cancel(vfs, timers);
