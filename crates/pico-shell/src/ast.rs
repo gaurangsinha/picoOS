@@ -251,6 +251,21 @@ impl ParsedLine {
         self.commands.get(start..end).unwrap_or(&[])
     }
 
+    pub(crate) fn pipeline_command_at(&self, pipeline: PipelineSpec, offset: usize) -> CommandSpec {
+        let [first, ..] = &self.commands;
+        let idx = usize::from(pipeline.first_cmd) + offset;
+        *self.commands.get(idx).unwrap_or(first)
+    }
+
+    pub(crate) fn list_item_at(&self, index: usize) -> ListItem {
+        let [first, ..] = &self.items;
+        *self.items.get(index).unwrap_or(first)
+    }
+
+    pub(crate) fn item_count(&self) -> usize {
+        self.item_count
+    }
+
     /// Returns the top-level chained pipeline list items.
     pub fn items(&self) -> &[ListItem] {
         self.items.get(..self.item_count).unwrap_or(&[])

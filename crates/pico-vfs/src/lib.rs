@@ -191,11 +191,11 @@ impl Vfs {
     }
 
     /// Creates directory `path` inside `/tmp` or `/etc`.
-    pub fn mkdir(
+    pub fn mkdir<'m>(
         &mut self,
         cwd: &str,
         path: &str,
-        etc: Option<&mut dyn MountFs>,
+        etc: Option<&mut (dyn MountFs + 'm)>,
     ) -> Result<(), VfsError> {
         let norm = normalize_path(cwd, path)?;
         match route_path(norm.as_str())? {
@@ -221,11 +221,11 @@ impl Vfs {
     }
 
     /// Removes a file or empty directory under `/tmp` or `/etc`.
-    pub fn remove(
+    pub fn remove<'m>(
         &mut self,
         cwd: &str,
         path: &str,
-        etc: Option<&mut dyn MountFs>,
+        etc: Option<&mut (dyn MountFs + 'm)>,
     ) -> Result<(), VfsError> {
         let norm = normalize_path(cwd, path)?;
         match route_path(norm.as_str())? {
@@ -241,12 +241,12 @@ impl Vfs {
     }
 
     /// Opens a file or device handle under `/bin`, `/tmp`, `/etc`, or `/dev`.
-    pub fn open(
+    pub fn open<'m>(
         &mut self,
         cwd: &str,
         path: &str,
         flags: OpenFlags,
-        etc: Option<&mut dyn MountFs>,
+        etc: Option<&mut (dyn MountFs + 'm)>,
     ) -> Result<FileHandle, VfsError> {
         let norm = normalize_path(cwd, path)?;
         let (mount, dev_route, rel_str) = match route_path(norm.as_str())? {

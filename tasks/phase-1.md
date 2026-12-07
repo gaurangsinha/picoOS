@@ -32,7 +32,7 @@ Goal: Build the custom stackless async executor, bounded async pipes, unified VF
   - **Scope:** Implement a zero-heap, static-arena lexer and parser for the pure pipeline grammar: pipelines (`|`), redirections (`>`, `>>`, `<`), chaining (`;`, `&&`, `||`), backgrounding (`&`), variable assignments (`NAME=val`), `$VAR`/`${VAR}`, command substitution `$(...)`, `'...'`/`"..."` quoting, `\` escapes, `#` comments, and bounded capacity diagnostics.
   - **Measurable Outcome:** Unit tests assert exact AST output on complex nested pipelines, quotes, comments, `$VAR`, `$(...)`, and deterministic syntax/overflow errors for malformed inputs (unclosed quotes, empty pipeline segments, arena overflow); `cargo xtask mcdc -p pico-shell` passes at `100.00%`.
 
-- [ ] **P1-07: Shell Evaluator, Env Store, `$(...)` & Job Table (`pico-shell`)**
+- [x] **P1-07: Shell Evaluator, Env Store, `$(...)` & Job Table (`pico-shell`)**
   - **Dependencies:** P1-04, P1-06
   - **Scope:** Implement shell variable storage (`$?`, `$VAR`, assignments), bounded `$(...)` stdout capture, multi-stage concurrent pipeline wiring over `pico-pipe`, `>`, `>>`, `<` VFS redirections, `&&`/`||`/`;` short-circuiting, 6-slot background job table (`&`), and `Ctrl-C` foreground job cancellation.
   - **Measurable Outcome:** Integration tests verify multi-stage pipelines (`echo 1 | tee /tmp/a > /tmp/b`), `&&`/`||` exit-code branching, `$?` and `$(...)` substitution, background job tracking, and foreground `Ctrl-C` leaving `&` jobs alive; `cargo xtask mcdc -p pico-shell` passes at `100.00%`.

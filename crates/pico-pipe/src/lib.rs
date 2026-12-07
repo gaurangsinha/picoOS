@@ -29,6 +29,14 @@ struct PipeSlot {
     write_waker: Cell<Option<Waker>>,
 }
 
+/// Non-borrowing read handle referencing a slot inside [`PipePool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipeReadEnd(u8);
+
+/// Non-borrowing write handle referencing a slot inside [`PipePool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipeWriteEnd(u8);
+
 /// Static pool of `8 × 512 B` bounded async SPSC ring-buffer pipes.
 pub struct PipePool {
     slots: [PipeSlot; PIPE_POOL_SIZE],
@@ -75,9 +83,13 @@ impl PipePool {
         active
     }
 
-    /// Allocates one bounded pipe slot and returns its `(PipeReader, PipeWriter)` halves.
-    pub fn allocate(&self) -> Result<(PipeReader<'_>, PipeWriter<'_>), PipeError> {
-        for slot in &self.slots {
+    fn slot_at(&self, index: u8) -> &PipeSlot {
+        let [first, ..] = &self.slots;
+        self.slots.get(usize::from(index)).unwrap_or(first)
+    }
+
+    fn allocate_slot(&self) -> Result<(u8, &PipeSlot), PipeError> {
+        for (idx, slot) in self.slots.iter().enumerate() {
             if !slot.allocated.get() {
                 slot.allocated.set(true);
                 slot.head.set(0);
@@ -86,10 +98,52 @@ impl PipePool {
                 slot.writer_open.set(true);
                 slot.read_waker.set(None);
                 slot.write_waker.set(None);
-                return Ok((PipeReader { slot }, PipeWriter { slot }));
+                return Ok((idx as u8, slot));
             }
         }
         Err(PipeError::PoolExhausted)
+    }
+
+    /// Allocates one bounded pipe slot and returns its `(PipeReader, PipeWriter)` halves.
+    pub fn allocate(&self) -> Result<(PipeReader<'_>, PipeWriter<'_>), PipeError> {
+        let (_, slot) = self.allocate_slot()?;
+        Ok((PipeReader { slot }, PipeWriter { slot }))
+    }
+
+    /// Allocates one bounded pipe slot returning non-borrowing index handles.
+    pub fn allocate_ends(&self) -> Result<(PipeReadEnd, PipeWriteEnd), PipeError> {
+        let (idx, _) = self.allocate_slot()?;
+        Ok((PipeReadEnd(idx), PipeWriteEnd(idx)))
+    }
+
+    /// Polls a non-blocking read using a [`PipeReadEnd`] token.
+    pub fn poll_read_end(
+        &self,
+        end: PipeReadEnd,
+        dst: &mut [u8],
+        cx: &mut Context<'_>,
+    ) -> Poll<usize> {
+        slot_poll_read(self.slot_at(end.0), dst, cx)
+    }
+
+    /// Polls a non-blocking write using a [`PipeWriteEnd`] token.
+    pub fn poll_write_end(
+        &self,
+        end: PipeWriteEnd,
+        src: &[u8],
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<usize, PipeError>> {
+        slot_poll_write(self.slot_at(end.0), src, cx)
+    }
+
+    /// Closes the read side identified by `end` and releases the slot once both ends close.
+    pub fn close_read_end(&self, end: PipeReadEnd) {
+        slot_close_read(self.slot_at(end.0));
+    }
+
+    /// Closes the write side identified by `end` and delivers EOF to the reader.
+    pub fn close_write_end(&self, end: PipeWriteEnd) {
+        slot_close_write(self.slot_at(end.0));
     }
 }
 
@@ -97,6 +151,97 @@ fn release_slot_if_unused(slot: &PipeSlot) {
     if !slot.reader_open.get() && !slot.writer_open.get() {
         slot.allocated.set(false);
     }
+}
+
+fn slot_close_read(slot: &PipeSlot) {
+    slot.reader_open.set(false);
+    slot.read_waker.set(None);
+    if let Some(w) = slot.write_waker.take() {
+        w.wake();
+    }
+    release_slot_if_unused(slot);
+}
+
+fn slot_close_write(slot: &PipeSlot) {
+    slot.writer_open.set(false);
+    slot.write_waker.set(None);
+    if let Some(w) = slot.read_waker.take() {
+        w.wake();
+    }
+    release_slot_if_unused(slot);
+}
+
+fn slot_poll_read(slot: &PipeSlot, dst: &mut [u8], cx: &mut Context<'_>) -> Poll<usize> {
+    if dst.is_empty() {
+        return Poll::Ready(0);
+    }
+
+    let len = slot.len.get();
+    if len > 0 {
+        let head = slot.head.get();
+        let count = dst.len().min(len);
+        for (src_cell, dst_byte) in slot
+            .buf
+            .iter()
+            .skip(head)
+            .chain(slot.buf.iter())
+            .zip(dst.iter_mut())
+            .take(count)
+        {
+            *dst_byte = src_cell.get();
+        }
+        slot.head.set((head + count) % PIPE_CAPACITY);
+        slot.len.set(len - count);
+        if let Some(w) = slot.write_waker.take() {
+            w.wake();
+        }
+        return Poll::Ready(count);
+    }
+
+    if !slot.writer_open.get() {
+        return Poll::Ready(0);
+    }
+
+    slot.read_waker.set(Some(cx.waker().clone()));
+    Poll::Pending
+}
+
+fn slot_poll_write(
+    slot: &PipeSlot,
+    src: &[u8],
+    cx: &mut Context<'_>,
+) -> Poll<Result<usize, PipeError>> {
+    if !slot.reader_open.get() {
+        return Poll::Ready(Err(PipeError::BrokenPipe));
+    }
+    if src.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+
+    let len = slot.len.get();
+    let free = PIPE_CAPACITY - len;
+    if free > 0 {
+        let tail = (slot.head.get() + len) % PIPE_CAPACITY;
+        let count = src.len().min(free);
+        for (dst_cell, &src_byte) in slot
+            .buf
+            .iter()
+            .skip(tail)
+            .chain(slot.buf.iter())
+            .zip(src.iter())
+            .take(count)
+        {
+            dst_cell.set(src_byte);
+        }
+        slot.len.set(len + count);
+        if let Some(w) = slot.read_waker.take() {
+            w.wake();
+        }
+        return Poll::Ready(Ok(count));
+    }
+
+    slot.write_waker.set(Some(cx.waker().clone()));
+    Poll::Pending
 }
 
 /// Receiving half of a bounded async pipe.
@@ -107,39 +252,7 @@ pub struct PipeReader<'a> {
 impl PipeReader<'_> {
     /// Attempts to read available bytes into `dst`, registering `cx` if empty and writer is open.
     pub fn poll_read(&mut self, dst: &mut [u8], cx: &mut Context<'_>) -> Poll<usize> {
-        if dst.is_empty() {
-            return Poll::Ready(0);
-        }
-
-        let len = self.slot.len.get();
-        if len > 0 {
-            let head = self.slot.head.get();
-            let count = dst.len().min(len);
-            for (src_cell, dst_byte) in self
-                .slot
-                .buf
-                .iter()
-                .skip(head)
-                .chain(self.slot.buf.iter())
-                .zip(dst.iter_mut())
-                .take(count)
-            {
-                *dst_byte = src_cell.get();
-            }
-            self.slot.head.set((head + count) % PIPE_CAPACITY);
-            self.slot.len.set(len - count);
-            if let Some(w) = self.slot.write_waker.take() {
-                w.wake();
-            }
-            return Poll::Ready(count);
-        }
-
-        if !self.slot.writer_open.get() {
-            return Poll::Ready(0);
-        }
-
-        self.slot.read_waker.set(Some(cx.waker().clone()));
-        Poll::Pending
+        slot_poll_read(self.slot, dst, cx)
     }
 
     /// Asynchronously reads bytes into `dst`, returning `0` on writer EOF.
@@ -150,12 +263,7 @@ impl PipeReader<'_> {
 
 impl Drop for PipeReader<'_> {
     fn drop(&mut self) {
-        self.slot.reader_open.set(false);
-        self.slot.read_waker.set(None);
-        if let Some(w) = self.slot.write_waker.take() {
-            w.wake();
-        }
-        release_slot_if_unused(self.slot);
+        slot_close_read(self.slot);
     }
 }
 
@@ -171,38 +279,7 @@ impl PipeWriter<'_> {
         src: &[u8],
         cx: &mut Context<'_>,
     ) -> Poll<Result<usize, PipeError>> {
-        if !self.slot.reader_open.get() {
-            return Poll::Ready(Err(PipeError::BrokenPipe));
-        }
-        if src.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-
-        let len = self.slot.len.get();
-        let free = PIPE_CAPACITY - len;
-        if free > 0 {
-            let tail = (self.slot.head.get() + len) % PIPE_CAPACITY;
-            let count = src.len().min(free);
-            for (dst_cell, &src_byte) in self
-                .slot
-                .buf
-                .iter()
-                .skip(tail)
-                .chain(self.slot.buf.iter())
-                .zip(src.iter())
-                .take(count)
-            {
-                dst_cell.set(src_byte);
-            }
-            self.slot.len.set(len + count);
-            if let Some(w) = self.slot.read_waker.take() {
-                w.wake();
-            }
-            return Poll::Ready(Ok(count));
-        }
-
-        self.slot.write_waker.set(Some(cx.waker().clone()));
-        Poll::Pending
+        slot_poll_write(self.slot, src, cx)
     }
 
     /// Asynchronously writes at least one byte from `src` (or returns `Ok(0)` for empty `src`).
@@ -223,12 +300,7 @@ impl PipeWriter<'_> {
 
 impl Drop for PipeWriter<'_> {
     fn drop(&mut self) {
-        self.slot.writer_open.set(false);
-        self.slot.write_waker.set(None);
-        if let Some(w) = self.slot.read_waker.take() {
-            w.wake();
-        }
-        release_slot_if_unused(self.slot);
+        slot_close_write(self.slot);
     }
 }
 
@@ -426,5 +498,32 @@ mod tests {
         assert!(matches!(r3.poll_read(&mut dummy, &mut cx), Poll::Pending));
         drop(w3);
         assert_eq!(r3.poll_read(&mut dummy, &mut cx), Poll::Ready(0));
+    }
+
+    #[test]
+    fn non_borrowing_pipe_ends_stream_close_and_exhaustion() {
+        let pool = PipePool::new();
+        let (re, we) = pool.allocate_ends().unwrap();
+        assert_eq!(pool.active_count(), 1);
+
+        let waker = core::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut out = [0u8; 8];
+        assert!(matches!(
+            pool.poll_read_end(re, &mut out, &mut cx),
+            Poll::Pending
+        ));
+        assert_eq!(
+            pool.poll_write_end(we, b"hello", &mut cx),
+            Poll::Ready(Ok(5))
+        );
+        assert_eq!(pool.poll_read_end(re, &mut out, &mut cx), Poll::Ready(5));
+        assert_eq!(&out[..5], b"hello");
+
+        pool.close_write_end(we);
+        assert_eq!(pool.poll_read_end(re, &mut out, &mut cx), Poll::Ready(0));
+        assert_eq!(pool.active_count(), 1);
+        pool.close_read_end(re);
+        assert_eq!(pool.active_count(), 0);
     }
 }
