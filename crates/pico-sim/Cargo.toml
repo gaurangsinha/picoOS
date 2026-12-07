@@ -6,3 +6,8 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+pico-hal-traits = { path = "../pico-hal-traits" }
+pico-kernel = { path = "../pico-kernel" }
+pico-vfs = { path = "../pico-vfs" }

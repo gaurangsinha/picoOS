@@ -47,7 +47,7 @@ Goal: Build the custom stackless async executor, bounded async pipes, unified VF
   - **Scope:** Implement `VirtualTty` (VT100 line editing, backspace, arrow-key command history ring, `Ctrl-C` interrupt dispatch, `Ctrl-D` EOF) and assemble `PicoKernel<H: HalBundle>` in `crates/pico-kernel` connecting `pico-exec`, `pico-pipe`, `pico-vfs`, `pico-shell`, `pico-tools`, and `/dev/console/usb0`.
   - **Measurable Outcome:** Automated end-to-end kernel tests boot `PicoKernel` over a virtual console stream, edit a command with backspace/history, run `echo 1 | tee /dev/gpio/22/val > /dev/gpio/wl0/val`, read `/dev/sys/mem`, and trigger `Ctrl-C` on a sleeping job; `cargo xtask mcdc -p pico-kernel` passes at `100.00%`.
 
-- [ ] **P1-10: Interactive Host Simulator (`pico-sim`)**
+- [x] **P1-10: Interactive Host Simulator (`pico-sim`)**
   - **Dependencies:** P1-09
   - **Scope:** Build `crates/pico-sim` binary implementing `HalBundle` for macOS/Linux: raw terminal stdin/stdout mapped to `/dev/console/usb0`, in-memory virtual GPIOs/PWM/ADC/LEDs with live state dump command, monotonic clock, and graceful exit on `reboot`.
   - **Measurable Outcome:** Running `cargo run -p pico-sim` boots to a `pico>` prompt and passes an automated expect-style PTY smoke test executing `ls /dev`, `echo out > /dev/gpio/22/mode`, `echo 1 | tee /dev/gpio/22/val > /dev/gpio/wl0/val`, `cat /dev/gpio/22/val`, and `free`.
