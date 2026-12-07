@@ -17,7 +17,7 @@ Goal: Build the custom stackless async executor, bounded async pipes, unified VF
   - **Scope:** Implement a fixed pool of `8 × 512 B` SPSC async ring-buffer pipes in `crates/pico-pipe`: `PipeReader`/`PipeWriter` halves, `async read` (waits when empty, returns `Ok(0)` on writer close), `async write` (waits when full, returns `BrokenPipe` if reader dropped), non-overlapping wrap-around ring indexing, and clean slot reclamation on drop.
   - **Measurable Outcome:** Tests cover pool exhaustion (`9th` pipe fails gracefully), wrap-around multi-KB transfers over 512 B capacity, backpressure wakeups, writer EOF, reader-drop `BrokenPipe`, and full slot reuse; `cargo xtask mcdc -p pico-pipe` passes at `100.00%`.
 
-- [ ] **P1-04: VFS Core, Path Resolver & `/tmp` RamFS (`pico-vfs`)**
+- [x] **P1-04: VFS Core, Path Resolver & `/tmp` RamFS (`pico-vfs`)**
   - **Dependencies:** P1-03
   - **Scope:** Build the `pico-vfs` mount table, canonical path normalizer (`.` / `..` / trailing slashes, path traversal clamping), typed `VfsError` enum, unified async `VfsNode`/`OpenFile` traits, `/bin` virtual directory listing, and a bounded 16 KB `/tmp` RamFS supporting `create`, `truncate`, `append`, `read`, `list`, `stat`, `mkdir`, and `rm`.
   - **Measurable Outcome:** Tests verify path normalization edge cases, `/tmp` read/write/append/truncate/remove, directory listing, `NoSpace` at the 16 KB limit, and `NotFound`/`AlreadyExists`/`InvalidInput` errors; `cargo xtask mcdc -p pico-vfs` passes at `100.00%`.

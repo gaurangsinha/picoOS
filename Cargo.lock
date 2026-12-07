@@ -60,6 +60,9 @@ version = "0.1.0"
 [[package]]
 name = "pico-vfs"
 version = "0.1.0"
+dependencies = [
+ "pico-hal-traits",
+]
 
 [[package]]
 name = "pico-w-bsp"
