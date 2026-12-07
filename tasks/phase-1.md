@@ -2,7 +2,7 @@
 
 Goal: Build the custom stackless async executor, bounded async pipes, unified VFS with `/dev/*` and `/tmp`, pure pipeline shell, bootstrap UNIX tools, Virtual TTY, and an interactive macOS/Linux host simulator (`pico-sim`) — all at 100% MC/DC coverage.
 
-- [ ] **P1-01: HAL Traits (`pico-hal-traits`)**
+- [x] **P1-01: HAL Traits (`pico-hal-traits`)**
   - **Dependencies:** P0-04
   - **Scope:** Define `#![no_std]`, zero-alloc async/non-blocking traits and error types in `crates/pico-hal-traits`: `Clock` (monotonic `now_us`), `GpioBank` (pins 0..28 + `wl0`, `GpioMode`, edge wait), `PwmBank`, `AdcBank` (channels 0..2 + die temp), `FlashDevice` (4 KB erase / 256 B write / read), `ConsoleIo` (byte stream RX/TX), `EntropySource`, `SysControl` (`reboot`, `bootsel`, `factory_reset`, `mem_stats`), and `NetControl` (Wi-Fi status/scan/ctl).
   - **Measurable Outcome:** `cargo xtask mcdc -p pico-hal-traits` exits `0` with `100.00%` line/region/function/branch coverage, and `cargo check --target thumbv6m-none-eabi -p pico-hal-traits` passes.
