@@ -2,7 +2,7 @@
 
 Goal: Establish the Rust Cargo workspace, `#![no_std]` lint rules, RP2040 cross-compilation target, and the automated AST + branch-coverage gate that enforces 100% structural masking MC/DC across all core OS crates from day one.
 
-- [ ] **P0-01: Toolchain & Target Verification Script (`cargo xtask check-env`)**
+- [x] **P0-01: Toolchain & Target Verification Script (`cargo xtask check-env`)**
   - **Dependencies:** None
   - **Scope:** Add `rust-toolchain.toml` (pinning nightly with `llvm-tools-preview` and `thumbv6m-none-eabi` target) and implement `cargo xtask check-env` to verify `rustc`, `cargo`, `thumbv6m-none-eabi`, `llvm-cov`, and `cargo-llvm-cov` availability and print exact remediation commands if anything is missing.
   - **Measurable Outcome:** `cargo xtask check-env` exits `0` locally and reports present versions for `rustc +nightly`, `thumbv6m-none-eabi`, `llvm-tools-preview`, and `cargo-llvm-cov`; simulating a missing tool returns a non-zero exit code with a clear install hint.
