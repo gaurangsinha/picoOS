@@ -1,6 +1,7 @@
 mod env_check;
 mod mcdc;
 mod mcdc_ast;
+mod uf2;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -64,6 +65,44 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "uf2" => {
+            let mut opts = uf2::Uf2Options::default();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--release" => opts.release = true,
+                    "--deploy" => opts.deploy = true,
+                    "--volume" => {
+                        let Some(v) = args.next() else {
+                            eprintln!("error: --volume requires a directory path");
+                            return ExitCode::from(2);
+                        };
+                        opts.volume = PathBuf::from(v);
+                    }
+                    "--max-sram" => {
+                        let Some(val) = args.next() else {
+                            eprintln!("error: --max-sram requires a byte count");
+                            return ExitCode::from(2);
+                        };
+                        let Ok(bytes) = val.parse::<usize>() else {
+                            eprintln!("error: invalid --max-sram byte count `{val}`");
+                            return ExitCode::from(2);
+                        };
+                        opts.max_sram_bytes = bytes;
+                    }
+                    other => {
+                        eprintln!("error: unknown argument `{other}`");
+                        print_usage();
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let root = workspace_root();
+            if let Err(err) = uf2::run_uf2(&root, &opts) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
         other => {
             eprintln!("error: unknown xtask command `{other}`");
             print_usage();
@@ -112,4 +151,5 @@ fn print_usage() {
     eprintln!("  check-env [--simulate-missing <tool>]  Verify nightly, thumbv6m-none-eabi, llvm-tools, and cargo-llvm-cov");
     eprintln!("  ast-check [-p <core-crate>...]         Verify AST structural MC/DC rules across core OS crates");
     eprintln!("  mcdc [-p <core-crate>...]              Run AST check + 100% llvm-cov --branch + thumbv6m check");
+    eprintln!("  uf2 [--release] [--deploy] [--volume <dir>]  Build firmware/pico-w-bsp UF2 image and check SRAM");
 }

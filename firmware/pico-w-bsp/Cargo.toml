@@ -4,5 +4,27 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "pico-w-bsp"
+path = "src/main.rs"
+
+[target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
+cortex-m = "0.7.6"
+cortex-m-rt = "0.7"
+embassy-rp = { version = "0.10.0", features = [
+    "rp2040",
+    "boot2-w25q080",
+    "rt",
+    "time-driver",
+    "critical-section-impl",
+    "unstable-pac",
+    "rom-func-cache",
+] }
+embassy-time = "0.5.2"
+rp-pac = { version = "7.0.0", features = ["rp2040"] }
+
 [lints]
 workspace = true
