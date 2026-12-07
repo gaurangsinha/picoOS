@@ -4,5 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+pico-exec = { path = "../pico-exec" }
+pico-hal-traits = { path = "../pico-hal-traits" }
+pico-pipe = { path = "../pico-pipe" }
+pico-shell = { path = "../pico-shell" }
+pico-vfs = { path = "../pico-vfs" }
+
 [lints]
 workspace = true

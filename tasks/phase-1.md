@@ -37,7 +37,7 @@ Goal: Build the custom stackless async executor, bounded async pipes, unified VF
   - **Scope:** Implement shell variable storage (`$?`, `$VAR`, assignments), bounded `$(...)` stdout capture, multi-stage concurrent pipeline wiring over `pico-pipe`, `>`, `>>`, `<` VFS redirections, `&&`/`||`/`;` short-circuiting, 6-slot background job table (`&`), and `Ctrl-C` foreground job cancellation.
   - **Measurable Outcome:** Integration tests verify multi-stage pipelines (`echo 1 | tee /tmp/a > /tmp/b`), `&&`/`||` exit-code branching, `$?` and `$(...)` substitution, background job tracking, and foreground `Ctrl-C` leaving `&` jobs alive; `cargo xtask mcdc -p pico-shell` passes at `100.00%`.
 
-- [ ] **P1-08: Bootstrap Core UNIX Tools (`pico-tools`)**
+- [x] **P1-08: Bootstrap Core UNIX Tools (`pico-tools`)**
   - **Dependencies:** P1-05, P1-07
   - **Scope:** Implement initial single-purpose tools against VFS + `pico-pipe`: `ls`, `cat`, `echo`, `tee`, `head`, `tail`, `cp`, `rm`, `mkdir`, `stat`, `jobs`, `kill`, `sleep`, `uptime`, `free`, `reboot`, and `help` (and wire their names into `/bin`).
   - **Measurable Outcome:** Every tool has positive, edge-case, bad-flag, and missing-file unit tests; `ls /bin` enumerates all 17 tools; `cargo xtask mcdc -p pico-tools` passes at `100.00%`.
