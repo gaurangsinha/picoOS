@@ -7,11 +7,11 @@ pub mod fs;
 
 pub use codec::{
     align_up_page, decode_record, encode_record, is_erased, padded_record_len,
-    read_record_header_from_flash, seal_record_in_place, validate_rel_path, write_record_pages,
-    DecodedRecord, FlashFsError, RecordHeader, RecordKind, SectorHeader, MAX_PATH_LEN,
-    MAX_SECTOR_RECORD_BYTES, PAGES_PER_SECTOR, PAGE_SIZE, RECORD_CRC_SIZE, RECORD_HEADER_SIZE,
-    RECORD_MAGIC, RECORD_OVERHEAD, SECTOR_DATA_OFFSET, SECTOR_HEADER_SIZE, SECTOR_MAGIC,
-    SECTOR_SIZE,
+    read_record_header_from_flash, resequence_record, seal_record_in_place, validate_rel_path,
+    write_record_pages, DecodedRecord, FlashFsError, RecordHeader, RecordKind, SectorHeader,
+    MAX_PATH_LEN, MAX_SECTOR_RECORD_BYTES, PAGES_PER_SECTOR, PAGE_SIZE, RECORD_CRC_SIZE,
+    RECORD_HEADER_SIZE, RECORD_MAGIC, RECORD_OVERHEAD, SECTOR_DATA_OFFSET, SECTOR_HEADER_SIZE,
+    SECTOR_MAGIC, SECTOR_SIZE,
 };
 pub use crc32::{crc32, crc32_finalize, crc32_init, crc32_update};
 pub use fs::{FlashFs, FlashStat, MAX_INDEX_ENTRIES, MAX_SECTORS, MIN_SECTORS};
@@ -27,6 +27,7 @@ pub fn is_page_aligned(offset: usize, page_size: usize) -> bool {
 mod tests {
     extern crate std;
 
+    use std::collections::BTreeMap;
     use std::format;
     use std::string::String;
     use std::vec;
@@ -45,7 +46,11 @@ mod tests {
         fail_read_after: Option<usize>,
         reads: core::cell::Cell<usize>,
         fail_program: bool,
+        program_calls: usize,
+        fail_program_at: Option<(usize, usize)>,
         fail_erase: bool,
+        erase_calls: usize,
+        fail_erase_at: Option<(usize, bool)>,
     }
 
     impl MemFlash {
@@ -60,7 +65,11 @@ mod tests {
                 fail_read_after: None,
                 reads: core::cell::Cell::new(0),
                 fail_program: false,
+                program_calls: 0,
+                fail_program_at: None,
                 fail_erase: false,
+                erase_calls: 0,
+                fail_erase_at: None,
             }
         }
     }
@@ -87,10 +96,24 @@ mod tests {
         }
 
         fn program_page(&mut self, offset: usize, data: &[u8]) -> Result<(), HalError> {
+            let call_idx = self.program_calls;
+            self.program_calls += 1;
             if self.fail_program {
                 return Err(HalError::IoError);
             }
             validate_flash_program(offset, data.len(), self.data.len())?;
+            if let Some((target_call, partial_bytes)) = self.fail_program_at {
+                if call_idx == target_call {
+                    let cut = partial_bytes.min(data.len());
+                    for (d, &s) in self.data[offset..offset + cut]
+                        .iter_mut()
+                        .zip(data[..cut].iter())
+                    {
+                        *d &= s;
+                    }
+                    return Err(HalError::IoError);
+                }
+            }
             for (d, &s) in self.data[offset..offset + data.len()]
                 .iter_mut()
                 .zip(data.iter())
@@ -101,10 +124,20 @@ mod tests {
         }
 
         fn erase_sector(&mut self, offset: usize) -> Result<(), HalError> {
+            let call_idx = self.erase_calls;
+            self.erase_calls += 1;
             if self.fail_erase {
                 return Err(HalError::IoError);
             }
             validate_flash_erase(offset, self.data.len())?;
+            if let Some((target_call, corrupt_header)) = self.fail_erase_at {
+                if call_idx == target_call {
+                    if corrupt_header {
+                        self.data[offset..offset + 8].fill(0x00);
+                    }
+                    return Err(HalError::IoError);
+                }
+            }
             self.data[offset..offset + SECTOR_SIZE].fill(FLASH_ERASED_BYTE);
             Ok(())
         }
@@ -659,10 +692,13 @@ mod tests {
         }
         assert_eq!(fs.sector_usage().0, 2);
 
-        // Saturate sectors 1 and 2 until erased_count == 1 (spare sector reserved -> NoSpace)
-        let big = vec![b'B'; 1800];
+        // Saturate all 3 usable sectors with distinct live files until flash is genuinely full -> NoSpace
+        let big = vec![b'B'; 3700];
+        let mut live_idx = 0u32;
         let err = loop {
-            match fs.write_at(&mut flash, "k", 0, &big, true, false) {
+            let key = format!("k{live_idx}");
+            live_idx += 1;
+            match fs.write_at(&mut flash, &key, 0, &big, true, false) {
                 Ok(_) => {}
                 Err(e) => break e,
             }
@@ -791,22 +827,34 @@ mod tests {
             off2 += plen;
         }
         let mut fs_full = FlashFs::mount(&flash_end).unwrap();
+        // Sector 1 treated as Invalid when all sectors appear Active (aborted GC invariant),
+        // reclaimed on next write so overwriting "f" succeeds cleanly.
+        fs_full
+            .write_at(&mut flash_end, "f", 0, b"new", true, false)
+            .unwrap();
+
+        // With 100% live 2-sector flash, write_at, mkdir, and remove all cleanly return NoSpace
+        let mut f_packed = MemFlash::new(2);
+        let mut fs_packed = FlashFs::format(&mut f_packed).unwrap();
+        fs_packed
+            .write_at(&mut f_packed, "full", 0, &[b'P'; 3600], true, false)
+            .unwrap();
         assert_eq!(
-            fs_full.write_at(&mut flash_end, "f", 0, b"new", true, false),
+            fs_packed.write_at(&mut f_packed, "full2", 0, b"x", true, false),
             Err(FlashFsError::NoSpace)
         );
         assert_eq!(
-            fs_full.mkdir(&mut flash_end, "new_dir"),
+            fs_packed.mkdir(&mut f_packed, "new_dir"),
             Err(FlashFsError::NoSpace)
         );
         assert_eq!(
-            fs_full.remove(&mut flash_end, "f"),
+            fs_packed.remove(&mut f_packed, "full"),
             Err(FlashFsError::NoSpace)
         );
         let _ = fs_end.entry_count();
 
         // Bounded index overflow: 64 active entries OK, 65th fails both in write_at/mkdir and mount!
-        let mut flash_idx = MemFlash::new(6);
+        let mut flash_idx = MemFlash::new(7);
         let mut fs_idx = FlashFs::format(&mut flash_idx).unwrap();
         for i in 0..MAX_INDEX_ENTRIES {
             let name = format!("f{i}");
@@ -939,5 +987,380 @@ mod tests {
             fs_roll.write_at(&mut roll_flash, "x", 0, &chunk, true, false),
             Err(FlashFsError::Hal(HalError::IoError))
         );
+    }
+
+    fn snapshot_fs(fs: &FlashFs, flash: &MemFlash) -> BTreeMap<String, Vec<u8>> {
+        fn collect(fs: &FlashFs, flash: &MemFlash, dir: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+            let mut items: Vec<(String, bool, usize)> = Vec::new();
+            fs.list(dir, &mut |name, st| {
+                let full = if dir.is_empty() {
+                    String::from(name)
+                } else {
+                    format!("{dir}/{name}")
+                };
+                items.push((full, st.is_dir, st.size));
+                Ok(())
+            })
+            .unwrap();
+            for (path, is_dir, size) in items {
+                if is_dir {
+                    out.insert(format!("{path}/"), Vec::new());
+                    collect(fs, flash, &path, out);
+                } else {
+                    let mut buf = vec![0u8; size];
+                    let n = fs.read_at(flash, &path, 0, &mut buf).unwrap();
+                    buf.truncate(n);
+                    out.insert(path, buf);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        collect(fs, flash, "", &mut out);
+        out
+    }
+
+    fn apply_model_write(model: &mut BTreeMap<String, Vec<u8>>, path: &str, data: &[u8]) {
+        model.insert(String::from(path), data.to_vec());
+    }
+
+    #[test]
+    fn resequence_record_validation_and_round_trip() {
+        let mut buf = [0u8; MAX_SECTOR_RECORD_BYTES];
+        let padded = encode_record(5, RecordKind::Write, "cfg", b"v1", &mut buf).unwrap();
+        assert_eq!(
+            resequence_record(&mut buf[..padded], 0),
+            Err(FlashFsError::InvalidLength)
+        );
+        let res_len = resequence_record(&mut buf[..padded], 99).unwrap();
+        assert_eq!(res_len, padded);
+        let dec = decode_record(&buf[..padded]).unwrap();
+        assert_eq!(dec.seq, 99);
+        assert_eq!(dec.data, b"v1");
+
+        buf[RECORD_HEADER_SIZE + 3] ^= 0xFF;
+        assert_eq!(
+            resequence_record(&mut buf[..padded], 100),
+            Err(FlashFsError::CorruptCrc)
+        );
+    }
+
+    #[test]
+    fn wear_leveling_stress_50_plus_full_flash_cycles_and_edge_cases() {
+        // 8 sectors (32 KiB). Write >60 full-flash equivalents (> 60 * 32 KiB) verifying GC rotation & integrity.
+        let mut flash = MemFlash::new(8);
+        let mut fs = FlashFs::format(&mut flash).unwrap();
+        let mut model = BTreeMap::new();
+
+        fs.mkdir(&mut flash, "www").unwrap();
+        model.insert(String::from("www/"), Vec::new());
+        fs.mkdir(&mut flash, "conf").unwrap();
+        model.insert(String::from("conf/"), Vec::new());
+
+        let total_volume_bytes = 8 * SECTOR_SIZE;
+        let target_bytes = 64 * total_volume_bytes;
+        let mut bytes_written = 0usize;
+        let mut iter = 0usize;
+
+        while bytes_written < target_bytes || fs.gc_count() < 55 {
+            let slot = iter % 5;
+            let val_len = match slot {
+                0 => 48,
+                1 => 310,
+                2 => 640,
+                3 => 950,
+                _ => 210,
+            };
+            let payload: Vec<u8> = (0..val_len)
+                .map(|k| ((iter + k * 7) & 0xFF) as u8)
+                .collect();
+            let path = match slot {
+                0 => "conf/hostname",
+                1 => "www/index.html",
+                2 => "conf/wifi.conf",
+                3 => "www/app.js",
+                _ => "conf/temp.txt",
+            };
+            fs.write_at(&mut flash, path, 0, &payload, true, false)
+                .unwrap();
+            apply_model_write(&mut model, path, &payload);
+            if slot == 4 && iter % 10 == 9 {
+                fs.remove(&mut flash, path).unwrap();
+                model.remove(path);
+            }
+            bytes_written += val_len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+            iter += 1;
+        }
+
+        assert!(fs.gc_count() >= 55, "gc_count={}", fs.gc_count());
+        for s in 0..8 {
+            let gen = fs.sector_erase_gen(s).unwrap();
+            assert!(gen >= 5, "sector {s} erase_gen={gen} did not wear-rotate");
+        }
+        assert_eq!(snapshot_fs(&fs, &flash), model);
+
+        let remounted = FlashFs::mount(&flash).unwrap();
+        assert_eq!(snapshot_fs(&remounted, &flash), model);
+
+        // N = 2 minimal flash configuration: compaction within 1 active + 1 spare sector (victim == head_sector)
+        let mut flash2 = MemFlash::new(2);
+        let mut fs2 = FlashFs::format(&mut flash2).unwrap();
+        for i in 0..35u8 {
+            fs2.write_at(&mut flash2, "state", 0, &[i; 200], true, false)
+                .unwrap();
+        }
+        assert!(fs2.gc_count() >= 2);
+        let mut check_buf = [0u8; 256];
+        assert_eq!(
+            fs2.read_at(&flash2, "state", 0, &mut check_buf).unwrap(),
+            200
+        );
+        assert_eq!(&check_buf[..200], &[34u8; 200]);
+
+        // Bin-packing ping-pong guard on 3 sectors: two 3328B files leave 512B free per sector,
+        // third 1024B write exercises loop bound returning Err(NoSpace) without hanging.
+        let mut flash3 = MemFlash::new(3);
+        let mut fs3 = FlashFs::format(&mut flash3).unwrap();
+        fs3.write_at(&mut flash3, "big0", 0, &[b'0'; 3200], true, false)
+            .unwrap();
+        fs3.write_at(&mut flash3, "big1", 0, &[b'1'; 3200], true, false)
+            .unwrap();
+        assert_eq!(
+            fs3.write_at(&mut flash3, "big2", 0, &[b'2'; 900], true, false),
+            Err(FlashFsError::NoSpace)
+        );
+
+        // Exercise invalid sector reclamation & HAL error paths during reclaim / GC
+        let mut f_invalid = MemFlash::new(3);
+        let mut fs_inv = FlashFs::format(&mut f_invalid).unwrap();
+        fs_inv
+            .write_at(&mut f_invalid, "x", 0, &[b'A'; 1800], true, false)
+            .unwrap();
+        fs_inv
+            .write_at(&mut f_invalid, "x", 0, &[b'B'; 1800], true, false)
+            .unwrap();
+        f_invalid.data[2 * SECTOR_SIZE] = 0x00; // corrupt spare sector header
+        let mut fs_inv_re = FlashFs::mount(&f_invalid).unwrap();
+        f_invalid.fail_erase = true;
+        assert_eq!(
+            fs_inv_re.write_at(&mut f_invalid, "x", 0, &[b'C'; 1800], true, false),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+        f_invalid.fail_erase = false;
+        fs_inv_re
+            .write_at(&mut f_invalid, "x", 0, &[b'C'; 1800], true, false)
+            .unwrap();
+
+        // Exercise GC read / program / erase error propagation
+        let mut f_gc_err = MemFlash::new(3);
+        let mut fs_ge = FlashFs::format(&mut f_gc_err).unwrap();
+        fs_ge
+            .write_at(&mut f_gc_err, "live", 0, &[b'K'; 1900], true, false)
+            .unwrap();
+        let pad_rec = vec![b'Z'; 1500];
+        fs_ge
+            .write_at(&mut f_gc_err, "churn", 0, &pad_rec, true, false)
+            .unwrap();
+        fs_ge
+            .write_at(&mut f_gc_err, "churn", 0, &pad_rec, true, false)
+            .unwrap();
+        fs_ge
+            .write_at(&mut f_gc_err, "pad", 0, &[b'p'; 300], true, false)
+            .unwrap();
+        let saved_gc = f_gc_err.data.clone();
+
+        let pad_write = vec![b'Z'; 1900];
+        // Fail read during copy_live_records inside GC
+        f_gc_err.fail_read = true;
+        assert_eq!(
+            fs_ge.write_at(&mut f_gc_err, "churn", 0, &pad_write, true, false),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+        // Fail program during allocate_head_sector in GC
+        f_gc_err = MemFlash::from_bytes(saved_gc.clone());
+        let mut fs_ge2 = FlashFs::mount(&f_gc_err).unwrap();
+        f_gc_err.fail_program = true;
+        assert_eq!(
+            fs_ge2.write_at(&mut f_gc_err, "churn", 0, &pad_write, true, false),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+        // Fail erase_sector(victim) at end of GC, leaving 0 erased sectors in RAM -> retry hits best_erased == None -> NoSpace
+        f_gc_err = MemFlash::from_bytes(saved_gc.clone());
+        let mut fs_ge3 = FlashFs::mount(&f_gc_err).unwrap();
+        f_gc_err.fail_erase = true;
+        assert_eq!(
+            fs_ge3.write_at(&mut f_gc_err, "churn", 0, &pad_write, true, false),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+        f_gc_err.fail_erase = false;
+        assert_eq!(
+            fs_ge3.write_at(&mut f_gc_err, "churn", 0, &pad_write, true, false),
+            Err(FlashFsError::NoSpace)
+        );
+        // Fail program mid-copy_live_records (program_call index 1 = first copied record page)
+        f_gc_err = MemFlash::from_bytes(saved_gc);
+        let mut fs_ge4 = FlashFs::mount(&f_gc_err).unwrap();
+        f_gc_err.fail_program_at = Some((1, 64));
+        assert_eq!(
+            fs_ge4.write_at(&mut f_gc_err, "churn", 0, &pad_write, true, false),
+            Err(FlashFsError::Hal(HalError::IoError))
+        );
+    }
+
+    fn verify_all_power_cuts<Op>(
+        base_bytes: &[u8],
+        before_model: &BTreeMap<String, Vec<u8>>,
+        after_model: &BTreeMap<String, Vec<u8>>,
+        mut run_op: Op,
+    ) where
+        Op: FnMut(&mut FlashFs, &mut MemFlash) -> Result<(), FlashFsError>,
+    {
+        // Clean run to count program_page and erase_sector calls
+        let mut probe = MemFlash::from_bytes(base_bytes.to_vec());
+        let mut fs_probe = FlashFs::mount(&probe).unwrap();
+        run_op(&mut fs_probe, &mut probe).unwrap();
+        let total_progs = probe.program_calls;
+        let total_erases = probe.erase_calls;
+
+        // Cut at EVERY program_page call and multiple partial-byte boundaries (0, 1, 12, 128, 255)
+        for p_idx in 0..total_progs {
+            for &partial in &[0usize, 1, 12, 128, 255] {
+                let mut f = MemFlash::from_bytes(base_bytes.to_vec());
+                f.fail_program_at = Some((p_idx, partial));
+                let mut fs = FlashFs::mount(&f).unwrap();
+                let res = run_op(&mut fs, &mut f);
+                assert_eq!(res, Err(FlashFsError::Hal(HalError::IoError)));
+
+                let mut rec = FlashFs::mount(&f).unwrap();
+                let got = snapshot_fs(&rec, &f);
+                assert!(
+                    got == *before_model || got == *after_model,
+                    "power cut at prog={p_idx} partial={partial} corrupted state"
+                );
+                // Recovery must allow subsequent committed mutations cleanly
+                let mut clean = MemFlash::from_bytes(f.data);
+                rec.write_at(&mut clean, "probe", 0, b"ok", true, false)
+                    .unwrap();
+                let final_fs = FlashFs::mount(&clean).unwrap();
+                let mut check = [0u8; 4];
+                assert_eq!(final_fs.read_at(&clean, "probe", 0, &mut check), Ok(2));
+                assert_eq!(&check[..2], b"ok");
+            }
+        }
+
+        // Cut at EVERY erase_sector call (both untouched and partial corrupt header)
+        for e_idx in 0..total_erases {
+            for &corrupt_hdr in &[false, true] {
+                let mut f = MemFlash::from_bytes(base_bytes.to_vec());
+                f.fail_erase_at = Some((e_idx, corrupt_hdr));
+                let mut fs = FlashFs::mount(&f).unwrap();
+                let res = run_op(&mut fs, &mut f);
+                assert_eq!(res, Err(FlashFsError::Hal(HalError::IoError)));
+
+                let mut rec = FlashFs::mount(&f).unwrap();
+                let got = snapshot_fs(&rec, &f);
+                assert!(
+                    got == *before_model || got == *after_model,
+                    "power cut at erase={e_idx} corrupt={corrupt_hdr} corrupted state"
+                );
+                let mut clean = MemFlash::from_bytes(f.data);
+                rec.write_at(&mut clean, "probe", 0, b"ok", true, false)
+                    .unwrap();
+                let final_fs = FlashFs::mount(&clean).unwrap();
+                let mut check = [0u8; 4];
+                assert_eq!(final_fs.read_at(&clean, "probe", 0, &mut check), Ok(2));
+                assert_eq!(&check[..2], b"ok");
+            }
+        }
+    }
+
+    #[test]
+    fn power_loss_fault_injection_at_every_page_and_erase() {
+        // 1. Multi-page write_at overwrite across 4 pages (650B -> 950B), plus mkdir and remove
+        let mut f1 = MemFlash::new(4);
+        let mut fs1 = FlashFs::format(&mut f1).unwrap();
+        fs1.mkdir(&mut f1, "cfg").unwrap();
+        fs1.write_at(&mut f1, "cfg/old.txt", 0, b"bye", true, false)
+            .unwrap();
+        let initial_bin = vec![b'A'; 650];
+        fs1.write_at(&mut f1, "cfg/state.bin", 0, &initial_bin, true, false)
+            .unwrap();
+        let before1 = snapshot_fs(&fs1, &f1);
+
+        let updated_bin = vec![b'B'; 950];
+        let mut after_write = before1.clone();
+        apply_model_write(&mut after_write, "cfg/state.bin", &updated_bin);
+        verify_all_power_cuts(&f1.data, &before1, &after_write, |fs, flash| {
+            fs.write_at(flash, "cfg/state.bin", 0, &updated_bin, true, false)?;
+            Ok(())
+        });
+
+        let mut after_mkdir = before1.clone();
+        after_mkdir.insert(String::from("extra/"), Vec::new());
+        verify_all_power_cuts(&f1.data, &before1, &after_mkdir, |fs, flash| {
+            fs.mkdir(flash, "extra")
+        });
+
+        let mut after_rm = before1.clone();
+        after_rm.remove("cfg/old.txt");
+        verify_all_power_cuts(&f1.data, &before1, &after_rm, |fs, flash| {
+            fs.remove(flash, "cfg/old.txt")
+        });
+
+        // 2. Full spare-sector GC cycle (cuts at gc_dst header, copied record pages, erase_sector(victim))
+        let mut f_spare = MemFlash::new(4);
+        let mut fs_sp = FlashFs::format(&mut f_spare).unwrap();
+        fs_sp
+            .write_at(&mut f_spare, "keep1", 0, &[b'K'; 400], true, false)
+            .unwrap();
+        fs_sp
+            .write_at(&mut f_spare, "churn", 0, &[b'1'; 1800], true, false)
+            .unwrap();
+        fs_sp
+            .write_at(&mut f_spare, "churn", 0, &[b'2'; 1800], true, false)
+            .unwrap();
+        fs_sp
+            .write_at(&mut f_spare, "keep2", 0, &[b'M'; 1800], true, false)
+            .unwrap();
+        // Now 3 sectors active, 1 spare erased, head has < 1800B -> next write triggers spare-sector GC!
+        let before_sp = snapshot_fs(&fs_sp, &f_spare);
+        let new_churn = vec![b'3'; 1800];
+        let mut after_sp = before_sp.clone();
+        apply_model_write(&mut after_sp, "churn", &new_churn);
+        verify_all_power_cuts(&f_spare.data, &before_sp, &after_sp, |fs, flash| {
+            fs.write_at(flash, "churn", 0, &new_churn, true, false)?;
+            Ok(())
+        });
+
+        // 3. Full fast-path GC cycle (head_sector already has >= victim_live free bytes!)
+        let mut f_fast = MemFlash::new(3);
+        let mut fs_fa = FlashFs::format(&mut f_fast).unwrap();
+        fs_fa
+            .write_at(&mut f_fast, "keep", 0, b"pinned", true, false)
+            .unwrap();
+        // Fill rest of sector 0 with overwrites leaving ~256B dead churn, spill into sector 1 keeping sector 1 light (<= 1500B)
+        for i in 0..14u8 {
+            fs_fa
+                .write_at(&mut f_fast, "spin", 0, &[i; 10], true, false)
+                .unwrap();
+        }
+        // Now next 256B write spills into sector 1 (erased_count == 1). Fill sector 1 slightly leaving ~1000B free while victim 0 only has "keep" (256B)!
+        fs_fa
+            .write_at(&mut f_fast, "spin", 0, &[b'S'; 1500], true, false)
+            .unwrap();
+        let before_fast = snapshot_fs(&fs_fa, &f_fast);
+        // Updating "spin" non-truncated after filling sector 1 up or writing 1800B when head has 2048B free triggers GC fast-path on sector 0 (256B live)!
+        // Top up sector 1 so 1280B free (256B < 1280B < 1800B)!
+        fs_fa
+            .write_at(&mut f_fast, "small", 0, &[b'T'; 600], true, false)
+            .unwrap();
+        let before_fast2 = snapshot_fs(&fs_fa, &f_fast);
+        let final_spin = vec![b'F'; 1400];
+        let mut after_fast = before_fast2.clone();
+        apply_model_write(&mut after_fast, "spin", &final_spin);
+        let _ = before_fast;
+        verify_all_power_cuts(&f_fast.data, &before_fast2, &after_fast, |fs, flash| {
+            fs.write_at(flash, "spin", 0, &final_spin, true, false)?;
+            Ok(())
+        });
     }
 }

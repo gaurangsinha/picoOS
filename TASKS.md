@@ -17,10 +17,10 @@ Master checklist tracking **picoOS v1** from workspace setup through a live Rasp
 |---|---|---|---:|---|
 | **Phase 0** | [Phase 0 Checklist](tasks/phase-0.md) | Workspace skeleton, toolchains, CI & 100% MC/DC gate | 5 | 5 / 5 |
 | **Phase 1** | [Phase 1 Checklist](tasks/phase-1.md) | Custom async executor, pipes, VFS, `/dev/*`, pure pipeline shell & `pico-sim` | 10 | 10 / 10 |
-| **Phase 2** | [Phase 2 Checklist](tasks/phase-2.md) | Persistent `pico-flashfs`, embedded stream filters, `sh` & `/etc/init.sh` | 7 | 2 / 7 |
+| **Phase 2** | [Phase 2 Checklist](tasks/phase-2.md) | Persistent `pico-flashfs`, embedded stream filters, `sh` & `/etc/init.sh` | 7 | 3 / 7 |
 | **Phase 3** | [Phase 3 Checklist](tasks/phase-3.md) | RP2040 bare-metal bring-up, USB-CDC console, HW drivers & UF2 flash | 7 | 0 / 7 |
 | **Phase 4** | [Phase 4 Checklist](tasks/phase-4.md) | CYW43 Wi-Fi, SoftAP setup, Basic Auth, Telnet, WebUI & `OnAir` demo | 10 | 0 / 10 |
-| **Total** | | **All Phases (v1)** | **39** | **17 / 39** |
+| **Total** | | **All Phases (v1)** | **39** | **18 / 39** |
 
 ## Related Documentation
 

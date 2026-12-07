@@ -12,7 +12,7 @@ Goal: Build the power-loss-safe `pico-flashfs` from scratch, mount persistent `/
   - **Scope:** Implement `FlashFs::mount()` and `format()`, scanning all 256 × 4 KB sectors, rebuilding the fixed-size in-RAM path index, honoring `Delete` tombstones, handling partial/torn tail records at mount time, and implementing VFS operations (`open`, `read`, `write`, `append`, `truncate`, `list`, `stat`, `mkdir`, `rm`).
   - **Measurable Outcome:** Tests verify formatting, hierarchical `/etc/www/index.html` create/read/overwrite/delete across remounts, ignoring torn tail records while preserving earlier valid data, and bounded-index overflow error; `cargo xtask mcdc -p pico-flashfs` passes at `100.00%`.
 
-- [ ] **P2-03: Wear-Leveling Compaction & Power-Loss Fault-Injection Suite (`pico-flashfs`)**
+- [x] **P2-03: Wear-Leveling Compaction & Power-Loss Fault-Injection Suite (`pico-flashfs`)**
   - **Dependencies:** P2-02
   - **Scope:** Implement sector garbage collection (GC) using the 1 reserved spare sector, copying live records with bumped `seq` numbers before erasing the oldest sector, plus an exhaustive fault-injection `MockFlash` test harness that aborts writes/erases at arbitrary byte offsets.
   - **Measurable Outcome:** Host stress test overwrites files across 50+ full-flash cycles triggering multiple GC rotations and injects power loss at every page boundary during write and GC without losing any previously committed file; `cargo xtask mcdc -p pico-flashfs` passes at `100.00%`.

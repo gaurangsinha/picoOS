@@ -1,9 +1,10 @@
 use pico_hal_traits::FlashDevice;
 
 use crate::codec::{
-    decode_record, padded_record_len, read_record_header_from_flash, seal_record_in_place,
-    validate_rel_path, write_record_pages, FlashFsError, RecordKind, SectorHeader, MAX_PATH_LEN,
-    MAX_SECTOR_RECORD_BYTES, PAGE_SIZE, RECORD_HEADER_SIZE, SECTOR_DATA_OFFSET, SECTOR_SIZE,
+    decode_record, padded_record_len, read_record_header_from_flash, resequence_record,
+    seal_record_in_place, validate_rel_path, write_record_pages, FlashFsError, RecordKind,
+    SectorHeader, MAX_PATH_LEN, MAX_SECTOR_RECORD_BYTES, PAGE_SIZE, RECORD_HEADER_SIZE,
+    SECTOR_DATA_OFFSET, SECTOR_SIZE,
 };
 
 /// Minimum sector count required (1 active data sector + 1 reserved GC spare sector).
@@ -179,6 +180,13 @@ impl FlashFs {
         }
 
         fs.sort_active_sectors(&mut active_list, active_count);
+        if active_count == num_sectors {
+            let aborted = usize::from(slice_u16_at(&active_list, active_count - 1));
+            let mut meta = fs.sector_meta(aborted);
+            meta.state = SectorState::Invalid;
+            fs.set_sector_meta(aborted, meta);
+            active_count -= 1;
+        }
         let mut max_record_seq = 0u32;
         let mut rec_buf = [0u8; MAX_SECTOR_RECORD_BYTES];
 
@@ -344,24 +352,20 @@ impl FlashFs {
     ) -> Result<usize, FlashFsError> {
         validate_rel_path(rel_path)?;
         let existing = self.find_entry(rel_path);
-        let (cur_len, old_flash_off) = match existing {
+        let cur_len = match existing {
             Some(idx) => {
                 let e = self.entry_at(idx);
                 if e.is_dir {
                     return Err(FlashFsError::IsADirectory);
                 }
-                let off = usize::from(e.sector) * SECTOR_SIZE
-                    + usize::from(e.offset)
-                    + RECORD_HEADER_SIZE
-                    + usize::from(e.path_len);
-                (usize::from(e.data_len), off)
+                usize::from(e.data_len)
             }
             None => {
                 self.validate_parent_dir(rel_path)?;
                 if self.find_free_entry().is_none() {
                     return Err(FlashFsError::NoSpace);
                 }
-                (0, 0)
+                0
             }
         };
 
@@ -377,6 +381,12 @@ impl FlashFs {
         let mut buf = [0u8; MAX_SECTOR_RECORD_BYTES];
         let payload_off = RECORD_HEADER_SIZE + rel_path.len();
         if !truncate && cur_len > 0 {
+            let idx = self.find_entry(rel_path).unwrap_or(0);
+            let e = self.entry_at(idx);
+            let old_flash_off = usize::from(e.sector) * SECTOR_SIZE
+                + usize::from(e.offset)
+                + RECORD_HEADER_SIZE
+                + usize::from(e.path_len);
             let old_dst = buf
                 .get_mut(payload_off..payload_off + cur_len)
                 .unwrap_or(&mut []);
@@ -509,34 +519,73 @@ impl FlashFs {
         flash: &mut F,
         needed: usize,
     ) -> Result<(), FlashFsError> {
-        let head = self.sector_meta(self.head_sector);
-        let free_in_head = SECTOR_SIZE - usize::from(head.write_offset);
-        if free_in_head >= needed {
-            return Ok(());
+        self.reclaim_invalid_sectors(flash)?;
+        for _ in 0..=self.num_sectors {
+            let head = self.sector_meta(self.head_sector);
+            let free_in_head = SECTOR_SIZE - usize::from(head.write_offset);
+            if free_in_head >= needed {
+                return Ok(());
+            }
+            let (erased_count, best_erased) = self.pick_best_erased_sector();
+            let Some(spare) = best_erased else {
+                return Err(FlashFsError::NoSpace);
+            };
+            if erased_count >= 2 {
+                self.allocate_head_sector(flash, spare)?;
+            } else {
+                self.gc_one_sector(flash, spare)?;
+            }
         }
-        let mut erased_count = 0usize;
-        let mut best_erased = None;
+        Err(FlashFsError::NoSpace)
+    }
+
+    fn reclaim_invalid_sectors<F: FlashDevice>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), FlashFsError> {
         for s in 0..self.num_sectors {
-            if self.sector_meta(s).state == SectorState::Erased {
-                erased_count += 1;
-                if best_erased.is_none() {
-                    best_erased = Some(s);
+            let mut meta = self.sector_meta(s);
+            if meta.state == SectorState::Invalid {
+                flash.erase_sector(s * SECTOR_SIZE)?;
+                meta.state = SectorState::Erased;
+                meta.sector_seq = 0;
+                meta.write_offset = SECTOR_DATA_OFFSET as u16;
+                self.set_sector_meta(s, meta);
+            }
+        }
+        Ok(())
+    }
+
+    fn pick_best_erased_sector(&self) -> (usize, Option<usize>) {
+        let mut count = 0usize;
+        let mut best: Option<usize> = None;
+        let mut best_gen = u32::MAX;
+        for s in 0..self.num_sectors {
+            let meta = self.sector_meta(s);
+            if meta.state == SectorState::Erased {
+                count += 1;
+                if best.is_none() || meta.erase_gen < best_gen {
+                    best = Some(s);
+                    best_gen = meta.erase_gen;
                 }
             }
         }
-        let Some(new_head) = best_erased else {
-            return Err(FlashFsError::NoSpace);
-        };
-        if erased_count < 2 {
-            return Err(FlashFsError::NoSpace);
-        }
+        (count, best)
+    }
+
+    fn allocate_head_sector<F: FlashDevice>(
+        &mut self,
+        flash: &mut F,
+        target: usize,
+    ) -> Result<(), FlashFsError> {
+        let prev_gen = self.sector_meta(target).erase_gen;
         let hdr = SectorHeader {
-            erase_gen: 1,
+            erase_gen: prev_gen.saturating_add(1),
             sector_seq: self.next_sector_seq,
         };
-        hdr.write_to_flash(flash, new_head)?;
+        hdr.write_to_flash(flash, target)?;
         self.set_sector_meta(
-            new_head,
+            target,
             SectorMeta {
                 state: SectorState::Active,
                 erase_gen: hdr.erase_gen,
@@ -544,8 +593,110 @@ impl FlashFs {
                 write_offset: SECTOR_DATA_OFFSET as u16,
             },
         );
-        self.head_sector = new_head;
+        self.head_sector = target;
         self.next_sector_seq += 1;
+        Ok(())
+    }
+
+    fn sector_live_bytes(&self, sector: usize) -> usize {
+        let mut total = 0usize;
+        for entry in &self.entries {
+            if entry.active && usize::from(entry.sector) == sector {
+                total += usize::from(entry.padded_len);
+            }
+        }
+        total
+    }
+
+    fn pick_victim_sector(&self) -> (usize, usize) {
+        let active_count = self.sector_usage().0;
+        let mut victim = self.head_sector;
+        let mut best_live = usize::MAX;
+        let mut best_score = usize::MAX;
+        let mut best_seq = u32::MAX;
+        for s in 0..self.num_sectors {
+            let meta = self.sector_meta(s);
+            if meta.state != SectorState::Active {
+                continue;
+            }
+            if active_count > 1 && s == self.head_sector {
+                continue;
+            }
+            let live = self.sector_live_bytes(s);
+            if live >= MAX_SECTOR_RECORD_BYTES {
+                continue;
+            }
+            let wear_penalty = (meta.erase_gen as usize).saturating_mul(512);
+            let score = live.saturating_add(wear_penalty);
+            let tie_older = score == best_score && meta.sector_seq < best_seq;
+            if score < best_score || tie_older {
+                victim = s;
+                best_live = live;
+                best_score = score;
+                best_seq = meta.sector_seq;
+            }
+        }
+        (victim, best_live)
+    }
+
+    fn copy_live_records<F: FlashDevice>(
+        &mut self,
+        flash: &mut F,
+        src_sector: usize,
+    ) -> Result<(), FlashFsError> {
+        let mut buf = [0u8; MAX_SECTOR_RECORD_BYTES];
+        for idx in 0..MAX_INDEX_ENTRIES {
+            let mut entry = self.entry_at(idx);
+            if !entry.active || usize::from(entry.sector) != src_sector {
+                continue;
+            }
+            let padded = usize::from(entry.padded_len);
+            let src_off = src_sector * SECTOR_SIZE + usize::from(entry.offset);
+            let slice = buf.get_mut(..padded).unwrap_or(&mut []);
+            flash.read(src_off, slice)?;
+            let new_seq = self.next_record_seq;
+            let _ = resequence_record(slice, new_seq);
+            self.append_sealed_record(flash, &buf, padded)?;
+            self.next_record_seq += 1;
+
+            let head = self.head_sector;
+            let new_off = usize::from(self.sector_meta(head).write_offset) - padded;
+            entry.seq = new_seq;
+            entry.sector = head as u16;
+            entry.offset = new_off as u16;
+            self.set_entry(idx, entry);
+        }
+        Ok(())
+    }
+
+    fn gc_one_sector<F: FlashDevice>(
+        &mut self,
+        flash: &mut F,
+        spare_sector: usize,
+    ) -> Result<(), FlashFsError> {
+        let (victim, victim_live) = self.pick_victim_sector();
+        if victim_live >= MAX_SECTOR_RECORD_BYTES {
+            return Err(FlashFsError::NoSpace);
+        }
+        let free_in_head =
+            SECTOR_SIZE - usize::from(self.sector_meta(self.head_sector).write_offset);
+        let can_append_to_head = victim != self.head_sector && free_in_head >= victim_live;
+        if !can_append_to_head {
+            self.allocate_head_sector(flash, spare_sector)?;
+        }
+        self.copy_live_records(flash, victim)?;
+        flash.erase_sector(victim * SECTOR_SIZE)?;
+        let erase_gen = self.sector_meta(victim).erase_gen;
+        self.set_sector_meta(
+            victim,
+            SectorMeta {
+                state: SectorState::Erased,
+                erase_gen,
+                sector_seq: 0,
+                write_offset: SECTOR_DATA_OFFSET as u16,
+            },
+        );
+        self.gc_count += 1;
         Ok(())
     }
 

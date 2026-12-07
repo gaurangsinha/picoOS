@@ -376,6 +376,20 @@ pub fn decode_record<'a>(buf: &'a [u8]) -> Result<DecodedRecord<'a>, FlashFsErro
     })
 }
 
+/// Re-seals a decoded flash record in place inside `buf` with an updated sequence number.
+pub fn resequence_record(buf: &mut [u8], new_seq: u32) -> Result<usize, FlashFsError> {
+    if new_seq == 0 {
+        return Err(FlashFsError::InvalidLength);
+    }
+    let dec = decode_record(buf)?;
+    let crc_offset = RECORD_HEADER_SIZE + dec.path.len() + dec.data.len();
+    let padded_len = dec.padded_len;
+    write_u32_at(buf, 4, new_seq);
+    let sum = crc32(buf.get(..crc_offset).unwrap_or(&[]));
+    write_u32_at(buf, crc_offset, sum);
+    Ok(padded_len)
+}
+
 /// Writes an already encoded, page-aligned log record slice page-by-page into `sector_index`.
 pub fn write_record_pages<F: FlashDevice>(
     flash: &mut F,
