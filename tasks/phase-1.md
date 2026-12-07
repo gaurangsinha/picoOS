@@ -27,7 +27,7 @@ Goal: Build the custom stackless async executor, bounded async pipes, unified VF
   - **Scope:** Wire HAL traits into UTF-8 line-oriented `/dev/*` nodes: `/dev/gpio/0..28/{mode,val,edge}`, `/dev/gpio/wl0/val`, `/dev/pwm/0..7/{freq,duty,enable}`, `/dev/adc/{0..2,temp}`, `/dev/time/{uptime,wall,tick}`, `/dev/console/{usb0,null,zero}`, `/dev/net/wifi/{status,scan,ctl}`, and `/dev/sys/{mem,jobs,reboot}`.
   - **Measurable Outcome:** Using mock HAL implementations, tests read/write every `/dev/*` node (including blocking `edge` and `tick` streams, `null` EOF, `zero` infinite NULs, invalid mode/value rejection, and `mem` telemetry); `cargo xtask mcdc -p pico-vfs` passes at `100.00%`.
 
-- [ ] **P1-06: Pure Pipeline Shell Lexer & Parser (`pico-shell`)**
+- [x] **P1-06: Pure Pipeline Shell Lexer & Parser (`pico-shell`)**
   - **Dependencies:** P0-04
   - **Scope:** Implement a zero-heap, static-arena lexer and parser for the pure pipeline grammar: pipelines (`|`), redirections (`>`, `>>`, `<`), chaining (`;`, `&&`, `||`), backgrounding (`&`), variable assignments (`NAME=val`), `$VAR`/`${VAR}`, command substitution `$(...)`, `'...'`/`"..."` quoting, `\` escapes, `#` comments, and bounded capacity diagnostics.
   - **Measurable Outcome:** Unit tests assert exact AST output on complex nested pipelines, quotes, comments, `$VAR`, `$(...)`, and deterministic syntax/overflow errors for malformed inputs (unclosed quotes, empty pipeline segments, arena overflow); `cargo xtask mcdc -p pico-shell` passes at `100.00%`.
