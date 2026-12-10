@@ -208,10 +208,14 @@ pub(crate) fn build_free(cmd: &ExpandedCommand) -> Result<SysTask, &'static str>
 
 pub(crate) fn build_reboot(cmd: &ExpandedCommand) -> Result<SysTask, &'static str> {
     if cmd.argc() > 2 {
-        return Err("usage: reboot [now|bootsel|factory-reset]\n");
+        return Err("usage: reboot [now|bootsel|--bootsel|factory-reset]\n");
     }
     let mode = if let Some(arg1) = cmd.arg(1) {
-        RebootMode::parse(arg1).map_err(|_| "reboot: unknown mode\n")?
+        if arg1 == "--bootsel" {
+            RebootMode::Bootsel
+        } else {
+            RebootMode::parse(arg1).map_err(|_| "reboot: unknown mode\n")?
+        }
     } else {
         RebootMode::Now
     };

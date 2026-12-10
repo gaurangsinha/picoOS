@@ -17,7 +17,7 @@ Goal: Bring up `firmware/pico-w-bsp` on real Raspberry Pi Pico W hardware over U
   - **Scope:** Implement `pico-hal-traits` for real RP2040 peripherals in `firmware/pico-w-bsp`: GPIO `0..28` (excluding internal CYW43 pins `23, 24, 25, 29`) with edge interrupts, PWM slices `0..7`, ADC channels `0..2` + internal temperature sensor (`temp` in `0.1°C`), `TIMER` microsecond clock, `ROSC` whitened `EntropySource`, and RP2040 `WATCHDOG` feeding inside the Core 0 executor loop.
   - **Measurable Outcome:** On real Pico W hardware over USB-CDC: toggling GPIO 22 lights a connected LED/multimeter (`3.3V`/`0V`), PWM dims an LED smoothly, `cat /dev/adc/temp` prints plausible room temperature (e.g., `20.0`–`35.0`), `cat /dev/time/uptime` increments monotonically, and a button on GPIO 15 fires `/dev/gpio/15/edge`.
 
-- [ ] **P3-04: Software Reboot & Reboot-to-BOOTSEL (`firmware/pico-w-bsp`)**
+- [x] **P3-04: Software Reboot & Reboot-to-BOOTSEL (`firmware/pico-w-bsp`)**
   - **Dependencies:** P3-03
   - **Scope:** Implement `SysControl::reboot()` (watchdog reset) and `SysControl::bootsel()` (RP2040 ROM `reset_to_usb_boot(0, 0)`) wired to `/dev/sys/reboot` and the `reboot` command (`reboot`, `reboot --bootsel`).
   - **Measurable Outcome:** Running `echo now > /dev/sys/reboot` resets the Pico W and returns to `pico>` within `< 2s`; running `echo bootsel > /dev/sys/reboot` mounts the `RPI-RP2` USB mass-storage drive on macOS without pressing the physical BOOTSEL button.

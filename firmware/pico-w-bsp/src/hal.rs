@@ -524,14 +524,19 @@ impl RpSys {
 
 impl SysControl for RpSys {
     fn request_reboot(&mut self, mode: RebootMode) -> Result<(), HalError> {
+        cortex_m::interrupt::disable();
         match mode {
             RebootMode::Now | RebootMode::FactoryReset => {
                 self.wd.trigger_reset();
-                Ok(())
+                loop {
+                    asm::wfe();
+                }
             }
             RebootMode::Bootsel => {
                 embassy_rp::rom_data::reset_to_usb_boot(0, 0);
-                Ok(())
+                loop {
+                    asm::wfe();
+                }
             }
         }
     }

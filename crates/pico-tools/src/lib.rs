@@ -1421,6 +1421,21 @@ mod tests {
             0
         );
         assert_eq!(hal.sys.reboot_mode, Some(RebootMode::Bootsel));
+        hal.sys.reboot_mode = None;
+        assert_eq!(
+            run_cmd(
+                &mut shell,
+                &mut vfs,
+                &mut hal,
+                &timers,
+                &pipes,
+                "reboot --bootsel"
+            )
+            .unwrap()
+            .0,
+            0
+        );
+        assert_eq!(hal.sys.reboot_mode, Some(RebootMode::Bootsel));
         assert_eq!(
             run_cmd(
                 &mut shell,
