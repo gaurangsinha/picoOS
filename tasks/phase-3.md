@@ -12,7 +12,7 @@ Goal: Bring up `firmware/pico-w-bsp` on real Raspberry Pi Pico W hardware over U
   - **Scope:** Implement non-blocking USB-CDC ACM driver (`embassy-rp` USB / `usb-device` + `usbd-serial`) bridged to Core 0's `ConsoleIo` trait (`/dev/console/usb0`), supporting hot-plugging/DTR reconnect without blocking kernel tasks when USB is disconnected.
   - **Measurable Outcome:** Plugging the Pico W into macOS enumerates `/dev/tty.usbmodem*`; connecting at `115200` displays the `pico>` prompt, runs pipelines (`ls /dev`, `echo hi > /tmp/x && cat /tmp/x`), and stays responsive after disconnecting and reconnecting the terminal.
 
-- [ ] **P3-03: RP2040 Hardware Peripheral Drivers: GPIO, PWM, ADC/Temp, Timer & Watchdog (`firmware/pico-w-bsp`)**
+- [x] **P3-03: RP2040 Hardware Peripheral Drivers: GPIO, PWM, ADC/Temp, Timer & Watchdog (`firmware/pico-w-bsp`)**
   - **Dependencies:** P3-02
   - **Scope:** Implement `pico-hal-traits` for real RP2040 peripherals in `firmware/pico-w-bsp`: GPIO `0..28` (excluding internal CYW43 pins `23, 24, 25, 29`) with edge interrupts, PWM slices `0..7`, ADC channels `0..2` + internal temperature sensor (`temp` in `0.1°C`), `TIMER` microsecond clock, `ROSC` whitened `EntropySource`, and RP2040 `WATCHDOG` feeding inside the Core 0 executor loop.
   - **Measurable Outcome:** On real Pico W hardware over USB-CDC: toggling GPIO 22 lights a connected LED/multimeter (`3.3V`/`0V`), PWM dims an LED smoothly, `cat /dev/adc/temp` prints plausible room temperature (e.g., `20.0`–`35.0`), `cat /dev/time/uptime` increments monotonically, and a button on GPIO 15 fires `/dev/gpio/15/edge`.

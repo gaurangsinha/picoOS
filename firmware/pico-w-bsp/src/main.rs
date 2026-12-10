@@ -27,7 +27,7 @@ mod firmware {
     use cortex_m::asm;
     use cortex_m_rt::entry;
     use embassy_rp::bind_interrupts;
-    use embassy_rp::gpio::{Level, Output};
+    use embassy_rp::gpio::Flex;
     use embassy_rp::peripherals::USB;
     use embassy_rp::usb::{Driver, InterruptHandler};
     use embassy_rp::watchdog::Watchdog;
@@ -92,7 +92,37 @@ mod firmware {
     #[entry]
     fn main() -> ! {
         let p = embassy_rp::init(Default::default());
-        let led22 = Output::new(p.PIN_22, Level::Low);
+        let pins: [Option<Flex<'static>>; 29] = [
+            Some(Flex::new(p.PIN_0)),
+            Some(Flex::new(p.PIN_1)),
+            Some(Flex::new(p.PIN_2)),
+            Some(Flex::new(p.PIN_3)),
+            Some(Flex::new(p.PIN_4)),
+            Some(Flex::new(p.PIN_5)),
+            Some(Flex::new(p.PIN_6)),
+            Some(Flex::new(p.PIN_7)),
+            Some(Flex::new(p.PIN_8)),
+            Some(Flex::new(p.PIN_9)),
+            Some(Flex::new(p.PIN_10)),
+            Some(Flex::new(p.PIN_11)),
+            Some(Flex::new(p.PIN_12)),
+            Some(Flex::new(p.PIN_13)),
+            Some(Flex::new(p.PIN_14)),
+            Some(Flex::new(p.PIN_15)),
+            Some(Flex::new(p.PIN_16)),
+            Some(Flex::new(p.PIN_17)),
+            Some(Flex::new(p.PIN_18)),
+            Some(Flex::new(p.PIN_19)),
+            Some(Flex::new(p.PIN_20)),
+            Some(Flex::new(p.PIN_21)),
+            Some(Flex::new(p.PIN_22)),
+            None, // PIN_23 reserved for CYW43 power
+            None, // PIN_24 reserved for CYW43 gSPI DIO
+            None, // PIN_25 reserved for CYW43 gSPI CS
+            Some(Flex::new(p.PIN_26)),
+            Some(Flex::new(p.PIN_27)),
+            Some(Flex::new(p.PIN_28)),
+        ];
         let wd = Watchdog::new(p.WATCHDOG);
 
         let usb_driver = Driver::new(p.USB, Irqs);
@@ -121,7 +151,7 @@ mod firmware {
         let mut usb_dev = builder.build();
         let (usb_sender, usb_receiver, usb_ctrl) = cdc.split_with_control();
 
-        let hal = PicoWHal::new(led22, wd);
+        let hal = PicoWHal::new(pins, wd);
         let kernel = init_kernel(hal);
         let _ = kernel.boot(None, 32);
 
