@@ -2,12 +2,12 @@
 
 Goal: Bring up `firmware/pico-w-bsp` on real Raspberry Pi Pico W hardware over USB BOOTSEL (`.uf2`), exposing the interactive USB-CDC serial rescue shell and real GPIO, PWM, ADC/temperature, timer, watchdog, and dual-core-safe flash storage.
 
-- [ ] **P3-01: RP2040 Memory Map, Boot2, Panic Handler & UF2 Packager (`firmware/pico-w-bsp`, `xtask uf2`)**
+- [x] **P3-01: RP2040 Memory Map, Boot2, Panic Handler & UF2 Packager (`firmware/pico-w-bsp`, `xtask uf2`)**
   - **Dependencies:** P2-06
   - **Scope:** Configure `memory.x` for RP2040 (2048 KB Flash split into firmware + 1024 KB `/etc` `pico-flashfs` partition at the top of flash, 264 KB SRAM), link `rp2040-boot2` W25Q080 stage-2 bootloader, add minimal `#[panic_handler]` (logging via reset scratch + watchdog reset), and implement `cargo xtask uf2` converting ELF -> `.uf2` (and optionally copying to mounted `/Volumes/RPI-RP2`).
   - **Measurable Outcome:** `cargo xtask uf2 --release` builds a valid RP2040 UF2 binary (`0x0A324655` magic, family ID `0xE48BFF56`), static `.data`+`.bss` SRAM fits well below the Phase 3 budget (`< 100 KB`), and a flashed Pico W boots blink-alive on hardware.
 
-- [ ] **P3-02: USB-CDC ACM Serial Console Driver (`firmware/pico-w-bsp`)**
+- [x] **P3-02: USB-CDC ACM Serial Console Driver (`firmware/pico-w-bsp`)**
   - **Dependencies:** P3-01
   - **Scope:** Implement non-blocking USB-CDC ACM driver (`embassy-rp` USB / `usb-device` + `usbd-serial`) bridged to Core 0's `ConsoleIo` trait (`/dev/console/usb0`), supporting hot-plugging/DTR reconnect without blocking kernel tasks when USB is disconnected.
   - **Measurable Outcome:** Plugging the Pico W into macOS enumerates `/dev/tty.usbmodem*`; connecting at `115200` displays the `pico>` prompt, runs pipelines (`ls /dev`, `echo hi > /tmp/x && cat /tmp/x`), and stays responsive after disconnecting and reconnecting the terminal.
